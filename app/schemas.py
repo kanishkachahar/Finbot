@@ -1,14 +1,35 @@
 """Pydantic request and response schemas for the FinBot API."""
 
+from __future__ import annotations
+
+import re
 from typing import List, Optional
-from pydantic import BaseModel, Field
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _clean_text(value: str) -> str:
+    cleaned = _CONTROL_CHAR_RE.sub("", value).strip()
+    if not cleaned:
+        raise ValueError("Input must not be empty or whitespace-only")
+    return cleaned
 
 
 class LoginRequest(BaseModel):
     """Credentials payload for POST /auth/login."""
 
+    model_config = ConfigDict(extra="forbid")
+
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, v: str) -> str:
+        return _clean_text(v)
 
 
 class TokenResponse(BaseModel):
@@ -32,9 +53,29 @@ class UserInfo(BaseModel):
 class ChatRequest(BaseModel):
     """User query payload for POST /chat."""
 
+    model_config = ConfigDict(extra="forbid")
+
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str] = Field(default=None, max_length=128)
     top_k: Optional[int] = Field(default=None, ge=1, le=20)
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, v: str) -> str:
+        cleaned = _clean_text(v)
+        if len(cleaned) > 2000:
+            raise ValueError("Message exceeds maximum length of 2000 characters")
+        return cleaned
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not _SESSION_ID_RE.match(cleaned):
+            raise ValueError("session_id must contain only alphanumeric characters, '-' or '_'")
+        return cleaned
 
 
 class SourceCitation(BaseModel):
@@ -61,4 +102,6 @@ class HealthResponse(BaseModel):
     status: str
     vector_store: str
     llm_provider: str
+    retrieval_mode: str
+    demo_mode: bool
     indexed_chunks: int

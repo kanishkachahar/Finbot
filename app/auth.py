@@ -1,18 +1,28 @@
-"""Authentication utilities: bcrypt password verification and JWT issuance/validation."""
+"""Authentication utilities: YAML user store, bcrypt, rate limiting, and JWT validation."""
 
 from __future__ import annotations
 
+import threading
+import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict
+from functools import lru_cache
+from pathlib import Path
+from typing import Deque, Dict, Tuple
 
 import bcrypt
 import jwt
+import yaml
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import get_settings
 from app.rbac import RBACPolicyError, get_allowed_departments
+
+# Constant-time dummy bcrypt hash (cost 12) to prevent username-enumeration timing attacks.
+_DUMMY_BCRYPT_HASH = "$2b$12$VMjmwfzbb7U7alTHft2UUeCwlrBOEQ8quaK5Duxot5qPTffx99ypC"
+_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 @dataclass(frozen=True)
@@ -22,53 +32,117 @@ class UserRecord:
     username: str
     password_hash: str
     role: str
+    demo: bool = False
 
 
-# Seeded demo users covering every RBAC role (bcrypt cost 12; zero plaintext passwords).
-_USERS_DB: Dict[str, UserRecord] = {
-    "tony": UserRecord(
-        username="Tony",
-        password_hash="$2b$12$VMjmwfzbb7U7alTHft2UUeCwlrBOEQ8quaK5Duxot5qPTffx99ypC",
-        role="engineering",
-    ),
-    "peter": UserRecord(
-        username="Peter",
-        password_hash="$2b$12$5SCbkaw7WTZHFxevfH205.PMDJLEo19e8qXjRNfvsf921R0ZQFrES",
-        role="engineering",
-    ),
-    "sam": UserRecord(
-        username="Sam",
-        password_hash="$2b$12$yqZikjESdheXLA9H.weXEuvNW2gyZ8B2mO2LUp/lL7rzuWf9xenma",
-        role="finance",
-    ),
-    "natasha": UserRecord(
-        username="Natasha",
-        password_hash="$2b$12$Z.0yLHalifZteImPuAx8OOsZDTqUn.qv2qTni3cDOJpkibmi5vwLa",
-        role="hr",
-    ),
-    "bruce": UserRecord(
-        username="Bruce",
-        password_hash="$2b$12$17q0Z75CNW0dCzDLWj4e5udRwmiY2sb1392Ob7C3FG5NciUo2fSOG",
-        role="marketing",
-    ),
-    "sid": UserRecord(
-        username="Sid",
-        password_hash="$2b$12$dL9MZX17006FqvT3n3NJhOsGn6qUMtzFj7IwSXANUGaN8mYiv1Wfq",
-        role="marketing",
-    ),
-    "alex": UserRecord(
-        username="Alex",
-        password_hash="$2b$12$KhUFdvxsfPti9Hv3RhkhCOgU0PrAju6UzxjslUW/uwG/7GqchfIMm",
-        role="general",
-    ),
-    "admin": UserRecord(
-        username="Admin",
-        password_hash="$2b$12$6pE9CkPlgFjPZBcfqJt9juF4z.ZNtfqP6Iu12o1tDCyghwW7HN/d2",
-        role="c_level",
-    ),
-}
+class LoginRateLimiter:
+    """Sliding-window failed-login limiter with temporary lockout."""
 
-_bearer_scheme = HTTPBearer(auto_error=False)
+    def __init__(self) -> None:
+        self._failures: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
+        self._ip_failures: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lockouts: Dict[Tuple[str, str], float] = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, dq: Deque[float], now: float, window: int) -> None:
+        cutoff = now - window
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+
+    def check_allowed(self, client_ip: str, username: str) -> None:
+        settings = get_settings()
+        now = time.monotonic()
+        key = (client_ip, username.strip().lower())
+        with self._lock:
+            until = self._lockouts.get(key)
+            if until and until > now:
+                retry_after = max(1, int(until - now))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            if until and until <= now:
+                self._lockouts.pop(key, None)
+
+            ip_dq = self._ip_failures[client_ip]
+            self._prune(ip_dq, now, settings.login_window_seconds)
+            if len(ip_dq) >= settings.login_max_attempts * 3:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Try again later.",
+                    headers={"Retry-After": str(settings.login_lockout_seconds)},
+                )
+
+    def record_failure(self, client_ip: str, username: str) -> None:
+        settings = get_settings()
+        now = time.monotonic()
+        key = (client_ip, username.strip().lower())
+        with self._lock:
+            dq = self._failures[key]
+            self._prune(dq, now, settings.login_window_seconds)
+            dq.append(now)
+
+            ip_dq = self._ip_failures[client_ip]
+            self._prune(ip_dq, now, settings.login_window_seconds)
+            ip_dq.append(now)
+
+            if len(dq) >= settings.login_max_attempts:
+                self._lockouts[key] = now + settings.login_lockout_seconds
+                dq.clear()
+
+    def record_success(self, client_ip: str, username: str) -> None:
+        key = (client_ip, username.strip().lower())
+        with self._lock:
+            self._failures.pop(key, None)
+            self._lockouts.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._ip_failures.clear()
+            self._lockouts.clear()
+
+
+_rate_limiter = LoginRateLimiter()
+
+
+def get_rate_limiter() -> LoginRateLimiter:
+    """Return singleton LoginRateLimiter instance."""
+    return _rate_limiter
+
+
+@lru_cache(maxsize=1)
+def load_users(config_path: str | None = None, demo_mode: bool | None = None) -> Dict[str, UserRecord]:
+    """Load user accounts from config/users.yaml, gating demo accounts behind DEMO_MODE."""
+    settings = get_settings()
+    path = Path(config_path) if config_path else settings.resolve_path(settings.users_config_path)
+    allow_demo = settings.demo_mode if demo_mode is None else demo_mode
+    if not path.exists():
+        return {}
+
+    with path.open("r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh) or {}
+
+    entries = raw.get("users") or []
+    users: Dict[str, UserRecord] = {}
+    for item in entries:
+        is_demo = bool(item.get("demo", False))
+        if is_demo and not allow_demo:
+            continue
+        uname = str(item["username"]).strip()
+        users[uname.lower()] = UserRecord(
+            username=uname,
+            password_hash=str(item["password_hash"]),
+            role=str(item["role"]).strip(),
+            demo=is_demo,
+        )
+    return users
+
+
+def reload_users() -> None:
+    """Clear cached user store (used when settings/DEMO_MODE change in tests)."""
+    load_users.cache_clear()
 
 
 def hash_password(plain_password: str) -> str:
@@ -84,15 +158,27 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
-def authenticate_user(username: str, password: str) -> UserRecord:
-    """Look up user (case-insensitive username) and verify bcrypt password."""
-    record = _USERS_DB.get(username.strip().lower())
-    if not record or not verify_password(password, record.password_hash):
+def authenticate_user(username: str, password: str, *, client_ip: str = "local") -> UserRecord:
+    """
+    Authenticate user with constant-time bcrypt verification and rate-limit protection.
+    """
+    limiter = get_rate_limiter()
+    limiter.check_allowed(client_ip, username)
+
+    users = load_users()
+    record = users.get(username.strip().lower())
+    target_hash = record.password_hash if record else _DUMMY_BCRYPT_HASH
+    password_ok = verify_password(password, target_hash)
+
+    if not record or not password_ok:
+        limiter.record_failure(client_ip, username)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    limiter.record_success(client_ip, username)
     return record
 
 
@@ -106,18 +192,30 @@ def create_access_token(*, username: str, role: str) -> str:
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.jwt_expire_minutes)).timestamp()),
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
 def decode_access_token(token: str) -> Dict[str, str]:
-    """Decode and validate a JWT token, rejecting expired, tampered, or invalid roles."""
+    """
+    Decode and validate a JWT token, explicitly rejecting alg=none, expired,
+    tampered, or unknown-role tokens.
+    """
     settings = get_settings()
     try:
+        header = jwt.get_unverified_header(token)
+        alg = str(header.get("alg", "")).strip()
+        if alg.lower() == "none" or alg != settings.jwt_algorithm:
+            raise jwt.InvalidAlgorithmError("Disallowed JWT algorithm")
+
         payload = jwt.decode(
             token,
-            settings.jwt_secret_key,
+            settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "role", "exp"]},
+            options={
+                "require": ["sub", "role", "exp", "iat"],
+                "verify_signature": True,
+                "verify_exp": True,
+            },
         )
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(

@@ -10,6 +10,7 @@ import httpx
 import streamlit as st
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+DEMO_MODE_ENV = os.getenv("DEMO_MODE", "").strip().lower() == "true"
 
 ROLE_COLORS = {
     "engineering": "#2563EB",
@@ -28,6 +29,19 @@ DEMO_ACCOUNTS = [
     ("Alex", "generalpass", "general"),
     ("Admin", "adminpass123", "c_level"),
 ]
+
+
+def _is_demo_mode() -> bool:
+    if DEMO_MODE_ENV:
+        return True
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            resp = client.get(f"{API_BASE_URL}/health")
+            if resp.status_code == 200:
+                return bool(resp.json().get("demo_mode", False))
+    except httpx.HTTPError:
+        pass
+    return False
 
 
 def _init_state() -> None:
@@ -154,11 +168,12 @@ def _render_login_page() -> None:
                 else:
                     st.rerun()
 
-        with st.expander("Demo Accounts (One per Role)"):
-            st.markdown(
-                "| Username | Password | Role |\n|---|---|---|\n"
-                + "\n".join(f"| `{u}` | `{p}` | `{r}` |" for u, p, r in DEMO_ACCOUNTS)
-            )
+        if _is_demo_mode():
+            with st.expander("Demo Accounts (One per Role)"):
+                st.markdown(
+                    "| Username | Password | Role |\n|---|---|---|\n"
+                    + "\n".join(f"| `{u}` | `{p}` | `{r}` |" for u, p, r in DEMO_ACCOUNTS)
+                )
 
 
 def _render_chat_page() -> None:
