@@ -14,10 +14,18 @@ import httpx
 import numpy as np
 from qdrant_client import QdrantClient
 
+from app.analytics import (
+    AnalyticsAccessError,
+    AnalyticsValidationError,
+    parse_analytics_spec_deterministic,
+    parse_analytics_spec_with_llm,
+    validate_and_execute_spec,
+)
 from app.audit import get_audit_logger
 from app.config import get_settings
 from app.ingest import create_qdrant_client, get_embedding_model
 from app.rbac import build_qdrant_filter, get_allowed_departments
+from app.router import route_query
 from app.schemas import SourceCitation
 from app.security import filter_output_for_role, inspect_prompt_injection
 
@@ -531,6 +539,81 @@ def answer_query(
             "session_id": sid,
             "retrieved_chunks": [],
         }
+
+    # Route numeric / aggregation questions to role-gated pandas analytics tool
+    if route_query(query) == "analytics":
+        provider = settings.llm_provider.strip().lower()
+        if provider == "extractive":
+            spec = parse_analytics_spec_deterministic(query, role)
+        else:
+            def _json_caller(prompt_text: str) -> str:
+                msgs = [
+                    {"role": "system", "content": "Return ONLY a valid JSON object matching the requested schema."},
+                    {"role": "user", "content": prompt_text},
+                ]
+                if provider == "ollama":
+                    return _call_ollama(msgs)
+                if provider == "groq":
+                    return _call_openai_compatible(
+                        msgs,
+                        base_url="https://api.groq.com/openai/v1",
+                        api_key=settings.groq_api_key,
+                        model=settings.groq_model,
+                    )
+                if provider == "openai":
+                    return _call_openai_compatible(
+                        msgs,
+                        base_url=settings.openai_base_url,
+                        api_key=settings.openai_api_key,
+                        model=settings.openai_model,
+                    )
+                return ""
+
+            spec = parse_analytics_spec_with_llm(query, role, _json_caller)
+
+        if spec is not None:
+            try:
+                ans_text, citation = validate_and_execute_spec(spec, role)
+                safe_ans, safe_cites, was_redacted = filter_output_for_role(
+                    answer=ans_text,
+                    citations=[citation],
+                    allowed_departments=allowed_depts,
+                    refusal_message=REFUSAL_MESSAGE,
+                )
+                history_store.append_turn(username, sid, query, safe_ans)
+                audit.log_event(
+                    username=username,
+                    role=role,
+                    session_id=sid,
+                    query=query,
+                    sources=[f"{c.department}/{c.source_file}#{c.section}" for c in safe_cites],
+                    status="denied_analytics" if was_redacted else "allowed_analytics",
+                    retrieved_count=1 if safe_cites else 0,
+                )
+                return {
+                    "answer": safe_ans,
+                    "sources": safe_cites,
+                    "role": role,
+                    "session_id": sid,
+                    "retrieved_chunks": [],
+                }
+            except (AnalyticsAccessError, AnalyticsValidationError):
+                audit.log_event(
+                    username=username,
+                    role=role,
+                    session_id=sid,
+                    query=query,
+                    sources=[],
+                    status="denied_analytics",
+                    retrieved_count=0,
+                )
+                return {
+                    "answer": REFUSAL_MESSAGE,
+                    "sources": [],
+                    "role": role,
+                    "session_id": sid,
+                    "retrieved_chunks": [],
+                }
 
     history = history_store.get(username, sid)
     search_query = _build_contextual_query(query, history)
