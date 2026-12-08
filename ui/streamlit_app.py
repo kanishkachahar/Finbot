@@ -1,0 +1,247 @@
+"""Streamlit frontend for FinBot RBAC-secured enterprise chatbot."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from typing import Any, Dict, List, Optional
+
+import httpx
+import streamlit as st
+
+API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+ROLE_COLORS = {
+    "engineering": "#2563EB",
+    "finance": "#059669",
+    "hr": "#D97706",
+    "marketing": "#7C3AED",
+    "general": "#4B5563",
+    "c_level": "#DC2626",
+}
+
+DEMO_ACCOUNTS = [
+    ("Tony", "password123", "engineering"),
+    ("Sam", "financepass", "finance"),
+    ("Natasha", "hrpass123", "hr"),
+    ("Bruce", "securepass", "marketing"),
+    ("Alex", "generalpass", "general"),
+    ("Admin", "adminpass123", "c_level"),
+]
+
+
+def _init_state() -> None:
+    defaults: Dict[str, Any] = {
+        "token": None,
+        "username": None,
+        "role": None,
+        "allowed_departments": [],
+        "session_id": str(uuid.uuid4()),
+        "messages": [],
+        "top_k": 5,
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def _login(username: str, password: str) -> Optional[str]:
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                f"{API_BASE_URL}/auth/login",
+                json={"username": username, "password": password},
+            )
+            if resp.status_code == 401:
+                return "Invalid username or password."
+            resp.raise_for_status()
+            token_data = resp.json()
+
+            headers = {"Authorization": f"Bearer {token_data['access_token']}"}
+            me_resp = client.get(f"{API_BASE_URL}/me", headers=headers)
+            me_resp.raise_for_status()
+            me_data = me_resp.json()
+
+        st.session_state.token = token_data["access_token"]
+        st.session_state.username = me_data["username"]
+        st.session_state.role = me_data["role"]
+        st.session_state.allowed_departments = me_data["allowed_departments"]
+        st.session_state.session_id = str(uuid.uuid4())
+        st.session_state.messages = []
+        return None
+    except httpx.ConnectError:
+        return f"Unable to reach FinBot API at {API_BASE_URL}. Ensure the backend server is running."
+    except httpx.HTTPError as exc:
+        return f"Login failed: {exc}"
+
+
+def _send_chat(message: str, top_k: int) -> Dict[str, Any]:
+    headers = {"Authorization": f"Bearer {st.session_state.token}"}
+    payload = {
+        "message": message,
+        "session_id": st.session_state.session_id,
+        "top_k": top_k,
+    }
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post(f"{API_BASE_URL}/chat", json=payload, headers=headers)
+        if resp.status_code == 401:
+            raise PermissionError("Your session has expired. Please log in again.")
+        if resp.status_code >= 500:
+            detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+            raise RuntimeError(detail)
+        resp.raise_for_status()
+        return resp.json()
+
+
+def _clear_chat() -> None:
+    if st.session_state.token:
+        try:
+            headers = {"Authorization": f"Bearer {st.session_state.token}"}
+            with httpx.Client(timeout=10.0) as client:
+                client.post(
+                    f"{API_BASE_URL}/chat/clear",
+                    params={"session_id": st.session_state.session_id},
+                    headers=headers,
+                )
+        except httpx.HTTPError:
+            pass
+    st.session_state.messages = []
+    st.session_state.session_id = str(uuid.uuid4())
+
+
+def _logout() -> None:
+    _clear_chat()
+    st.session_state.token = None
+    st.session_state.username = None
+    st.session_state.role = None
+    st.session_state.allowed_departments = []
+
+
+def _render_role_badge(role: str) -> None:
+    color = ROLE_COLORS.get(role, "#374151")
+    label = role.upper()
+    st.markdown(
+        f"""
+        <div style="display:inline-block;padding:4px 12px;border-radius:999px;
+                    background-color:{color};color:white;font-weight:600;
+                    font-size:0.85rem;letter-spacing:0.04em;">
+            ROLE: {label}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_login_page() -> None:
+    st.title("FinBot — Secure Enterprise Assistant")
+    st.caption("Role-Based Access Controlled RAG Chatbot for FinSolve Technologies")
+
+    col_left, col_mid, col_right = st.columns([1, 2, 1])
+    with col_mid:
+        st.subheader("Sign In")
+        with st.form("login_form", clear_on_submit=False):
+            username = st.text_input("Username", placeholder="e.g. Tony")
+            password = st.text_input("Password", type="password", placeholder="Enter password")
+            submitted = st.form_submit_button("Log In", use_container_width=True)
+
+        if submitted:
+            if not username.strip() or not password:
+                st.warning("Please enter both username and password.")
+            else:
+                err = _login(username.strip(), password)
+                if err:
+                    st.error(err)
+                else:
+                    st.rerun()
+
+        with st.expander("Demo Accounts (One per Role)"):
+            st.markdown(
+                "| Username | Password | Role |\n|---|---|---|\n"
+                + "\n".join(f"| `{u}` | `{p}` | `{r}` |" for u, p, r in DEMO_ACCOUNTS)
+            )
+
+
+def _render_chat_page() -> None:
+    with st.sidebar:
+        st.header("Session Profile")
+        st.write(f"**User:** {st.session_state.username}")
+        _render_role_badge(st.session_state.role or "general")
+        st.write("")
+        depts = ", ".join(f"`{d}`" for d in st.session_state.allowed_departments)
+        st.markdown(f"**Permitted Collections:** {depts}")
+        st.divider()
+        st.session_state.top_k = st.slider("Top-K Chunks", min_value=1, max_value=10, value=st.session_state.top_k)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("Clear Chat", use_container_width=True):
+                _clear_chat()
+                st.rerun()
+        with col2:
+            if st.button("Logout", use_container_width=True):
+                _logout()
+                st.rerun()
+
+    col_title, col_badge = st.columns([4, 1])
+    with col_title:
+        st.title("FinBot Assistant")
+    with col_badge:
+        st.write("")
+        _render_role_badge(st.session_state.role or "general")
+
+    st.caption("Answers are strictly grounded in documents your role is authorized to access.")
+
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            sources: List[Dict[str, Any]] = msg.get("sources") or []
+            if msg["role"] == "assistant" and sources:
+                with st.expander(f"Sources ({len(sources)})"):
+                    for src in sources:
+                        st.markdown(
+                            f"- **{src['department']}** / `{src['source_file']}` — "
+                            f"*{src['section']}* (score: `{src['score']:.3f}`)"
+                        )
+
+    prompt = st.chat_input("Ask a question about FinSolve policies, reports, or docs...")
+    if prompt:
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Searching authorized documents..."):
+                try:
+                    data = _send_chat(prompt, top_k=st.session_state.top_k)
+                    answer = data["answer"]
+                    sources = data.get("sources", [])
+                    st.markdown(answer)
+                    if sources:
+                        with st.expander(f"Sources ({len(sources)})"):
+                            for src in sources:
+                                st.markdown(
+                                    f"- **{src['department']}** / `{src['source_file']}` — "
+                                    f"*{src['section']}* (score: `{src['score']:.3f}`)"
+                                )
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": answer, "sources": sources}
+                    )
+                except PermissionError as exc:
+                    st.error(str(exc))
+                except httpx.ConnectError:
+                    st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
+                except Exception as exc:
+                    st.error(f"Request failed: {exc}")
+
+
+def main() -> None:
+    st.set_page_config(page_title="FinBot — RBAC RAG Chatbot", page_icon="🔐", layout="wide")
+    _init_state()
+    if not st.session_state.token:
+        _render_login_page()
+    else:
+        _render_chat_page()
+
+
+if __name__ == "__main__":
+    main()

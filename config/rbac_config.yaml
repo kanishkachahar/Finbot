@@ -1,0 +1,42 @@
+# Single source of truth for Role-Based Access Control (RBAC).
+# Every role automatically includes "general" (company-wide handbook/policies).
+# "c_level" has full access across every department collection.
+
+roles:
+  general:
+    description: "General employee access (company handbook and shared policies)"
+    allowed_departments:
+      - general
+
+  engineering:
+    description: "Engineering team access"
+    allowed_departments:
+      - engineering
+      - general
+
+  finance:
+    description: "Finance team access"
+    allowed_departments:
+      - finance
+      - general
+
+  hr:
+    description: "Human Resources team access"
+    allowed_departments:
+      - hr
+      - general
+
+  marketing:
+    description: "Marketing team access"
+    allowed_departments:
+      - marketing
+      - general
+
+  c_level:
+    description: "Executive C-Level access across all departments"
+    allowed_departments:
+      - engineering
+      - finance
+      - general
+      - hr
+      - marketing
