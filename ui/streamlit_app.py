@@ -8,6 +8,9 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 DEMO_MODE_ENV = os.getenv("DEMO_MODE", "").strip().lower() == "true"
