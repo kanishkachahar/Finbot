@@ -15,10 +15,8 @@ from typing import Dict, Iterable, List, Tuple
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
-    FieldCondition,
-    Filter,
-    MatchValue,
     PayloadSchemaType,
+    PointIdsList,
     PointStruct,
     VectorParams,
 )
@@ -387,7 +385,10 @@ def run_ingestion(
 
         stale_ids = sorted(existing_ids - current_ids)
         if stale_ids:
-            qclient.delete(collection_name=target_collection, points_selector=stale_ids)
+            qclient.delete(
+                collection_name=target_collection,
+                points_selector=PointIdsList(points=list(stale_ids)),
+            )
 
         for batch in _batched(records, batch_size):
             embeddings = model.encode(
@@ -395,7 +396,7 @@ def run_ingestion(
                 normalize_embeddings=True,
                 show_progress_bar=False,
             )
-            points = [
+            point_structs = [
                 PointStruct(
                     id=rec.point_id,
                     vector=emb.tolist(),
@@ -411,7 +412,7 @@ def run_ingestion(
                 )
                 for rec, emb in zip(batch, embeddings)
             ]
-            qclient.upsert(collection_name=target_collection, points=points)
+            qclient.upsert(collection_name=target_collection, points=point_structs)
 
         count_res = qclient.count(collection_name=target_collection, exact=True)
         return {

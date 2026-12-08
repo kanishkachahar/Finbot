@@ -8,7 +8,7 @@ import threading
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import httpx
 import numpy as np
@@ -50,6 +50,19 @@ _STOPWORDS = {
     "when", "where", "which", "who", "why", "with", "you", "your",
     "finsolve", "technologies", "company",
 }
+
+
+@dataclass
+class _FusedCandidate:
+    """Intermediate candidate during Reciprocal Rank Fusion."""
+
+    text: str
+    department: str
+    source_file: str
+    section: str
+    allowed_roles: List[str]
+    dense_score: float
+    rrf: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -301,68 +314,63 @@ def retrieve_chunks(
 
     rrf_k = 10.0
     max_possible_rrf = 2.0 / (rrf_k + 1.0)
-    fused: Dict[str, Dict[str, object]] = {}
+    fused: Dict[str, _FusedCandidate] = {}
 
     for rank, pt in enumerate(dense_points, start=1):
         pid = str(pt.id)
         payload = pt.payload or {}
-        entry = fused.setdefault(
-            pid,
-            {
-                "text": str(payload.get("text", "")),
-                "department": str(payload.get("department", "unknown")),
-                "source_file": str(payload.get("source_file", "unknown")),
-                "section": str(payload.get("section", "Overview")),
-                "allowed_roles": list(payload.get("allowed_roles", [])),
-                "dense_score": float(pt.score),
-                "rrf": 0.0,
-            },
-        )
-        entry["rrf"] = float(entry["rrf"]) + (1.0 / (rrf_k + rank))
+        entry = fused.get(pid)
+        if entry is None:
+            entry = _FusedCandidate(
+                text=str(payload.get("text", "")),
+                department=str(payload.get("department", "unknown")),
+                source_file=str(payload.get("source_file", "unknown")),
+                section=str(payload.get("section", "Overview")),
+                allowed_roles=[str(r) for r in (payload.get("allowed_roles") or [])],
+                dense_score=float(pt.score),
+            )
+            fused[pid] = entry
+        entry.rrf += 1.0 / (rrf_k + rank)
 
     for rank, (sdoc, _bm25_score) in enumerate(sparse_hits, start=1):
         pid = sdoc.point_id
-        entry = fused.setdefault(
-            pid,
-            {
-                "text": sdoc.text,
-                "department": sdoc.department,
-                "source_file": sdoc.source_file,
-                "section": sdoc.section,
-                "allowed_roles": list(sdoc.allowed_roles),
-                "dense_score": 0.0,
-                "rrf": 0.0,
-            },
-        )
-        entry["rrf"] = float(entry["rrf"]) + (1.0 / (rrf_k + rank))
+        entry = fused.get(pid)
+        if entry is None:
+            entry = _FusedCandidate(
+                text=sdoc.text,
+                department=sdoc.department,
+                source_file=sdoc.source_file,
+                section=sdoc.section,
+                allowed_roles=list(sdoc.allowed_roles),
+                dense_score=0.0,
+            )
+            fused[pid] = entry
+        entry.rrf += 1.0 / (rrf_k + rank)
 
     ordered = sorted(
         fused.values(),
-        key=lambda e: (float(e["rrf"]), float(e["dense_score"])),
+        key=lambda e: (e.rrf, e.dense_score),
         reverse=True,
     )[:k]
 
     chunks: List[RetrievedChunk] = []
     for item in ordered:
-        dept = str(item["department"])
-        roles_list = list(item["allowed_roles"])  # type: ignore[arg-type]
-        if dept not in allowed_depts or role not in roles_list:
+        if item.department not in allowed_depts or role not in item.allowed_roles:
             continue
-        d_score = float(item["dense_score"])
-        norm_rrf = float(item["rrf"]) / max_possible_rrf
+        norm_rrf = item.rrf / max_possible_rrf
         combined_score = (
-            max(d_score, 0.65 * d_score + 0.35 * norm_rrf)
-            if d_score > 0.0
+            max(item.dense_score, 0.65 * item.dense_score + 0.35 * norm_rrf)
+            if item.dense_score > 0.0
             else 0.60 * norm_rrf
         )
         chunks.append(
             RetrievedChunk(
-                text=str(item["text"]),
-                department=dept,
-                source_file=str(item["source_file"]),
-                section=str(item["section"]),
+                text=item.text,
+                department=item.department,
+                source_file=item.source_file,
+                section=item.section,
                 score=round(combined_score, 4),
-                allowed_roles=roles_list,
+                allowed_roles=item.allowed_roles,
             )
         )
     return chunks
@@ -572,7 +580,7 @@ def answer_query(
     session_id: Optional[str] = None,
     top_k: Optional[int] = None,
     client: Optional[QdrantClient] = None,
-) -> Dict[str, object]:
+) -> Dict[str, Any]:
     """
     Execute end-to-end RBAC-enforced RAG query and log to the audit trail.
     """

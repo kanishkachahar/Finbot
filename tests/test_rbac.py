@@ -6,7 +6,6 @@ from qdrant_client import QdrantClient
 from app.rag import REFUSAL_MESSAGE, answer_query, retrieve_chunks
 from app.rbac import RBACPolicyError, get_allowed_departments
 
-
 ALL_ROLES = ["engineering", "finance", "general", "hr", "marketing", "c_level"]
 
 PERMITTED_QUERIES = {

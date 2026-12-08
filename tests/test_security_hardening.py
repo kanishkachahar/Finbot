@@ -6,7 +6,6 @@ import base64
 import json
 from pathlib import Path
 
-import jwt
 import pytest
 from fastapi.testclient import TestClient
 
