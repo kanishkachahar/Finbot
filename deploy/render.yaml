@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: finbot-api
+    runtime: docker
+    dockerfilePath: ../Dockerfile
+    dockerCommand: sh -c "python -m app.ingest && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "true"
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: llama-3.1-8b-instant
+      - key: GROQ_API_KEY
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: RETRIEVAL_MODE
+        value: hybrid
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: web
+    name: finbot-ui
+    runtime: docker
+    dockerfilePath: ../Dockerfile
+    dockerCommand: streamlit run ui/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
+    envVars:
+      - key: API_BASE_URL
+        sync: false
+      - key: DEMO_MODE
+        value: "true"

@@ -38,5 +38,5 @@ jobs:
           DEMO_MODE: "true"
           LLM_PROVIDER: extractive
           RETRIEVAL_MODE: hybrid
-          JWT_SECRET: ci-test-jwt-secret-key-with-more-than-32-chars
+          JWT_SECRET: ci-test-jwt-secret-key-with-more-than-32-chars # pragma: allowlist secret
         run: pytest -v
