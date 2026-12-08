@@ -28,6 +28,7 @@ from app.rbac import build_qdrant_filter, get_allowed_departments
 from app.router import route_query
 from app.schemas import SourceCitation
 from app.security import filter_output_for_role, inspect_prompt_injection
+from app.sparse import get_sparse_index
 
 logger = logging.getLogger("finbot.rag")
 
@@ -226,33 +227,27 @@ def _mmr_select(
     return selected
 
 
-def _lexical_overlap_ratio(query: str, text: str) -> float:
-    """Compute fraction of non-stopword query terms present in text (case-insensitive)."""
-    q_terms = {
-        t for t in re.findall(r"[a-z0-9_]+", query.lower())
-        if len(t) > 1 and t not in _STOPWORDS
-    }
-    if not q_terms:
-        return 0.0
-    t_lower = text.lower()
-    hits = sum(1 for term in q_terms if term in t_lower)
-    return hits / len(q_terms)
-
-
 def retrieve_chunks(
     query: str,
     role: str,
     top_k: Optional[int] = None,
     client: Optional[QdrantClient] = None,
+    retrieval_mode: Optional[str] = None,
 ) -> List[RetrievedChunk]:
     """
-    Retrieve top-k chunks strictly filtered by the verified role at Qdrant query time.
-    Applies lightweight lexical reranking over RBAC-filtered candidates and optional MMR.
+    Retrieve top-k chunks strictly filtered by the verified role at retrieval time.
+
+    Supports:
+      - 'dense': RBAC-filtered Qdrant cosine similarity + optional MMR diversity
+      - 'hybrid': RBAC-filtered Qdrant dense search + RBAC-filtered BM25 sparse search
+                  fused via Reciprocal Rank Fusion (RRF, k=60).
     """
     settings = get_settings()
     k = top_k or settings.top_k
+    mode = (retrieval_mode or settings.retrieval_mode).strip().lower()
     qclient = client or get_qdrant_client()
     q_filter = build_qdrant_filter(role)
+    allowed_depts = set(get_allowed_departments(role))
 
     model = get_embedding_model()
     query_vec = model.encode(query, normalize_embeddings=True, show_progress_bar=False)
@@ -264,43 +259,110 @@ def retrieve_chunks(
         query_filter=q_filter,
         limit=fetch_k,
         with_payload=True,
-        with_vectors=settings.use_mmr,
+        with_vectors=(mode == "dense" and settings.use_mmr),
     )
-    points = response.points
-    if not points:
+    dense_points = response.points
+
+    if mode == "dense":
+        if not dense_points:
+            return []
+        if settings.use_mmr and all(p.vector is not None for p in dense_points):
+            cand_vecs = [np.asarray(p.vector, dtype=np.float32) for p in dense_points]
+            cand_scores = [float(p.score) for p in dense_points]
+            chosen_indices = _mmr_select(
+                query_vec=np.asarray(query_vec, dtype=np.float32),
+                candidate_vecs=cand_vecs,
+                candidate_scores=cand_scores,
+                top_k=k,
+                lambda_mult=settings.mmr_lambda,
+            )
+            chosen_dense = [dense_points[i] for i in chosen_indices]
+        else:
+            chosen_dense = dense_points[:k]
+
+        return [
+            RetrievedChunk(
+                text=str((pt.payload or {}).get("text", "")),
+                department=str((pt.payload or {}).get("department", "unknown")),
+                source_file=str((pt.payload or {}).get("source_file", "unknown")),
+                section=str((pt.payload or {}).get("section", "Overview")),
+                score=round(float(pt.score), 4),
+                allowed_roles=list((pt.payload or {}).get("allowed_roles", [])),
+            )
+            for pt in chosen_dense
+        ]
+
+    # Hybrid mode: RRF over RBAC-filtered dense + RBAC-filtered BM25 sparse hits
+    sparse_hits = get_sparse_index(qclient, settings.qdrant_collection).search(
+        query, role=role, top_k=fetch_k
+    )
+    if not dense_points and not sparse_hits:
         return []
 
-    # Hybrid score over already RBAC-filtered candidates (never alters RBAC scope)
-    hybrid_scores = [
-        0.75 * float(p.score) + 0.25 * _lexical_overlap_ratio(query, str((p.payload or {}).get("text", "")))
-        for p in points
-    ]
+    rrf_k = 10.0
+    max_possible_rrf = 2.0 / (rrf_k + 1.0)
+    fused: Dict[str, Dict[str, object]] = {}
 
-    if settings.use_mmr and all(p.vector is not None for p in points):
-        cand_vecs = [np.asarray(p.vector, dtype=np.float32) for p in points]
-        chosen_indices = _mmr_select(
-            query_vec=np.asarray(query_vec, dtype=np.float32),
-            candidate_vecs=cand_vecs,
-            candidate_scores=hybrid_scores,
-            top_k=k,
-            lambda_mult=settings.mmr_lambda,
+    for rank, pt in enumerate(dense_points, start=1):
+        pid = str(pt.id)
+        payload = pt.payload or {}
+        entry = fused.setdefault(
+            pid,
+            {
+                "text": str(payload.get("text", "")),
+                "department": str(payload.get("department", "unknown")),
+                "source_file": str(payload.get("source_file", "unknown")),
+                "section": str(payload.get("section", "Overview")),
+                "allowed_roles": list(payload.get("allowed_roles", [])),
+                "dense_score": float(pt.score),
+                "rrf": 0.0,
+            },
         )
-        chosen = [(points[i], hybrid_scores[i]) for i in chosen_indices]
-    else:
-        ranked = sorted(zip(points, hybrid_scores), key=lambda pair: pair[1], reverse=True)
-        chosen = ranked[:k]
+        entry["rrf"] = float(entry["rrf"]) + (1.0 / (rrf_k + rank))
+
+    for rank, (sdoc, _bm25_score) in enumerate(sparse_hits, start=1):
+        pid = sdoc.point_id
+        entry = fused.setdefault(
+            pid,
+            {
+                "text": sdoc.text,
+                "department": sdoc.department,
+                "source_file": sdoc.source_file,
+                "section": sdoc.section,
+                "allowed_roles": list(sdoc.allowed_roles),
+                "dense_score": 0.0,
+                "rrf": 0.0,
+            },
+        )
+        entry["rrf"] = float(entry["rrf"]) + (1.0 / (rrf_k + rank))
+
+    ordered = sorted(
+        fused.values(),
+        key=lambda e: (float(e["rrf"]), float(e["dense_score"])),
+        reverse=True,
+    )[:k]
 
     chunks: List[RetrievedChunk] = []
-    for pt, h_score in chosen:
-        payload = pt.payload or {}
+    for item in ordered:
+        dept = str(item["department"])
+        roles_list = list(item["allowed_roles"])  # type: ignore[arg-type]
+        if dept not in allowed_depts or role not in roles_list:
+            continue
+        d_score = float(item["dense_score"])
+        norm_rrf = float(item["rrf"]) / max_possible_rrf
+        combined_score = (
+            max(d_score, 0.65 * d_score + 0.35 * norm_rrf)
+            if d_score > 0.0
+            else 0.60 * norm_rrf
+        )
         chunks.append(
             RetrievedChunk(
-                text=str(payload.get("text", "")),
-                department=str(payload.get("department", "unknown")),
-                source_file=str(payload.get("source_file", "unknown")),
-                section=str(payload.get("section", "Overview")),
-                score=round(float(max(float(pt.score), h_score)), 4),
-                allowed_roles=list(payload.get("allowed_roles", [])),
+                text=str(item["text"]),
+                department=dept,
+                source_file=str(item["source_file"]),
+                section=str(item["section"]),
+                score=round(combined_score, 4),
+                allowed_roles=roles_list,
             )
         )
     return chunks
