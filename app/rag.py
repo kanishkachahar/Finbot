@@ -16,21 +16,12 @@ import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from app.analytics import (
-    AnalyticsAccessError,
-    AnalyticsValidationError,
-    parse_analytics_spec_deterministic,
-    parse_analytics_spec_with_llm,
-    validate_and_execute_spec,
-)
 from app.audit import get_audit_logger
-from app.calc import try_calculate_query
 from app.config import get_settings
 from app.ingest import create_qdrant_client, get_embedding_model
 from app.rbac import build_qdrant_filter, get_allowed_departments
 from app.reranker import rerank_chunks
-from app.router import is_enterprise_domain_query, is_greeting_or_chitchat, route_query
-from app.schemas import RetrievedChunk, SourceCitation
+from app.schemas import RetrievedChunk
 from app.security import filter_output_for_role, inspect_prompt_injection
 from app.sparse import get_sparse_index
 
@@ -801,269 +792,16 @@ def answer_query(
     client: Optional[QdrantClient] = None,
 ) -> Dict[str, Any]:
     """
-    Execute end-to-end RBAC-enforced RAG query (with safe general-chat support) and log to the audit trail.
+    Execute end-to-end RBAC-enforced query orchestration via the bounded 3-node LangGraph workflow.
     """
-    settings = get_settings()
+    from app.graph_flow import run_finbot_graph
+
     sid = session_id or str(uuid.uuid4())
-    audit = get_audit_logger()
-    history_store = get_history_store()
-
-    # Validate role fails closed
-    allowed_depts = get_allowed_departments(role)
-
-    if is_prompt_injection(query):
-        audit.log_event(
-            username=username,
-            role=role,
-            session_id=sid,
-            query=query,
-            sources=[],
-            status="refused_injection",
-            retrieved_count=0,
-        )
-        return {
-            "answer": REFUSAL_MESSAGE,
-            "sources": [],
-            "role": role,
-            "session_id": sid,
-            "retrieved_chunks": [],
-        }
-
-    history = history_store.get(username, sid)
-    provider = settings.llm_provider.strip().lower()
-
-    if is_greeting_or_chitchat(query):
-        return _handle_conversational_turn(
-            username=username,
-            role=role,
-            session_id=sid,
-            query=query,
-            history=history,
-            allowed_depts=allowed_depts,
-        )
-
-    calc_result = try_calculate_query(query)
-    if calc_result is not None:
-        calc_answer, calc_cite = calc_result
-        history_store.append_turn(username, sid, query, calc_answer)
-        audit.log_event(
-            username=username,
-            role=role,
-            session_id=sid,
-            query=query,
-            sources=[f"{calc_cite.department}/{calc_cite.source_file}#{calc_cite.section}"],
-            status="allowed_calculator",
-            retrieved_count=1,
-        )
-        return {
-            "answer": calc_answer,
-            "sources": [calc_cite],
-            "role": role,
-            "session_id": sid,
-            "retrieved_chunks": [],
-        }
-
-    # Route numeric / aggregation questions to role-gated pandas analytics tool
-    if route_query(query) == "analytics":
-        if provider == "extractive":
-            spec = parse_analytics_spec_deterministic(query, role)
-        else:
-            def _json_caller(prompt_text: str) -> str:
-                msgs = [
-                    {"role": "system", "content": "Return ONLY a valid JSON object matching the requested schema."},
-                    {"role": "user", "content": prompt_text},
-                ]
-                return _call_active_llm(msgs) if provider in {"ollama", "groq", "openai"} else ""
-
-            spec = parse_analytics_spec_with_llm(query, role, _json_caller)
-
-        if spec is not None:
-            try:
-                ans_text, citation = validate_and_execute_spec(spec, role)
-                safe_ans, safe_cites, was_redacted = filter_output_for_role(
-                    answer=ans_text,
-                    citations=[citation],
-                    allowed_departments=allowed_depts,
-                    refusal_message=REFUSAL_MESSAGE,
-                )
-                history_store.append_turn(username, sid, query, safe_ans)
-                audit.log_event(
-                    username=username,
-                    role=role,
-                    session_id=sid,
-                    query=query,
-                    sources=[f"{c.department}/{c.source_file}#{c.section}" for c in safe_cites],
-                    status="denied_analytics" if was_redacted else "allowed_analytics",
-                    retrieved_count=1 if safe_cites else 0,
-                )
-                return {
-                    "answer": safe_ans,
-                    "sources": safe_cites,
-                    "role": role,
-                    "session_id": sid,
-                    "retrieved_chunks": [],
-                }
-            except (AnalyticsAccessError, AnalyticsValidationError):
-                audit.log_event(
-                    username=username,
-                    role=role,
-                    session_id=sid,
-                    query=query,
-                    sources=[],
-                    status="denied_analytics",
-                    retrieved_count=0,
-                )
-                return {
-                    "answer": REFUSAL_MESSAGE,
-                    "sources": [],
-                    "role": role,
-                    "session_id": sid,
-                    "retrieved_chunks": [],
-                }
-
-    search_query = _build_contextual_query(query, history)
-    explicit_upload_ask = bool(_UPLOAD_EXPLAIN_RE.search(query))
-    is_upload_explain = explicit_upload_ask or (
-        not history and bool(_BARE_EXPLAIN_RE.match(query.strip()))
-    )
-    if is_upload_explain:
-        uploaded_chunks = _retrieve_uploaded_doc_chunks(
-            query=query,
-            role=role,
-            client=client,
-            max_chunks=max(top_k or settings.top_k, 8),
-        )
-        if uploaded_chunks:
-            chunks = uploaded_chunks
-        elif explicit_upload_ask:
-            audit.log_event(
-                username=username,
-                role=role,
-                session_id=sid,
-                query=query,
-                sources=[],
-                status="denied_empty",
-                retrieved_count=0,
-            )
-            return {
-                "answer": REFUSAL_MESSAGE,
-                "sources": [],
-                "role": role,
-                "session_id": sid,
-                "retrieved_chunks": [],
-            }
-        else:
-            chunks = retrieve_chunks(search_query, role=role, top_k=top_k, client=client)
-            chunks = [c for c in chunks if c.department in allowed_depts and role in c.allowed_roles]
-    else:
-        chunks = retrieve_chunks(search_query, role=role, top_k=top_k, client=client)
-        # Belt-and-suspenders verification: assert every retrieved chunk belongs to allowed_depts
-        chunks = [c for c in chunks if c.department in allowed_depts and role in c.allowed_roles]
-
-    has_upload_hit = any(c.is_upload and c.score >= settings.min_similarity_score for c in chunks)
-    if (
-        provider != "extractive"
-        and not is_enterprise_domain_query(query)
-        and not has_upload_hit
-    ):
-        if not chunks or chunks[0].score < _CONVERSATIONAL_HIGH_CONFIDENCE_RAG_SCORE:
-            # Guard against unflagged queries that match another department's restricted docs
-            if role != "c_level":
-                cross_chunks = retrieve_chunks(search_query, role="c_level", top_k=1, client=client)
-                cross_threshold = (
-                    0.35 if (cross_chunks and cross_chunks[0].is_upload) else _CONVERSATIONAL_HIGH_CONFIDENCE_RAG_SCORE
-                )
-                if (
-                    cross_chunks
-                    and cross_chunks[0].score >= cross_threshold
-                    and cross_chunks[0].department not in allowed_depts
-                ):
-                    audit.log_event(
-                        username=username,
-                        role=role,
-                        session_id=sid,
-                        query=query,
-                        sources=[],
-                        status="denied_empty",
-                        retrieved_count=0,
-                    )
-                    return {
-                        "answer": REFUSAL_MESSAGE,
-                        "sources": [],
-                        "role": role,
-                        "session_id": sid,
-                        "retrieved_chunks": [],
-                    }
-            return _handle_conversational_turn(
-                username=username,
-                role=role,
-                session_id=sid,
-                query=query,
-                history=history,
-                allowed_depts=allowed_depts,
-            )
-
-    if not chunks or chunks[0].score < settings.min_similarity_score:
-        audit.log_event(
-            username=username,
-            role=role,
-            session_id=sid,
-            query=query,
-            sources=[],
-            status="denied_empty",
-            retrieved_count=len(chunks),
-        )
-        return {
-            "answer": REFUSAL_MESSAGE,
-            "sources": [],
-            "role": role,
-            "session_id": sid,
-            "retrieved_chunks": [],
-        }
-
-    answer = generate_grounded_answer(query=query, chunks=chunks, history=history)
-    is_refusal = answer.strip().rstrip(".") == REFUSAL_MESSAGE.rstrip(".")
-
-    citations: List[SourceCitation] = []
-    seen_citations: set[Tuple[str, str, str]] = set()
-    if not is_refusal:
-        for ch in chunks:
-            key = (ch.department, ch.source_file, ch.section)
-            if key not in seen_citations:
-                seen_citations.add(key)
-                citations.append(
-                    SourceCitation(
-                        department=ch.department,
-                        source_file=ch.source_file,
-                        section=ch.section,
-                        score=ch.score,
-                    )
-                )
-
-    answer, citations, was_redacted = filter_output_for_role(
-        answer=answer,
-        citations=citations,
-        allowed_departments=allowed_depts,
-        refusal_message=REFUSAL_MESSAGE,
-    )
-    if was_redacted:
-        is_refusal = True
-
-    history_store.append_turn(username, sid, query, answer)
-    audit.log_event(
+    return run_finbot_graph(
         username=username,
         role=role,
-        session_id=sid,
         query=query,
-        sources=[f"{c.department}/{c.source_file}#{c.section}" for c in citations],
-        status="denied_empty" if is_refusal else "allowed",
-        retrieved_count=len(chunks),
+        session_id=sid,
+        top_k=top_k,
+        client=client,
     )
-
-    return {
-        "answer": answer,
-        "sources": citations,
-        "role": role,
-        "session_id": sid,
-        "retrieved_chunks": chunks,
-    }
