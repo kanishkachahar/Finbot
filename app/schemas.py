@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -76,6 +77,19 @@ class ChatRequest(BaseModel):
         if not _SESSION_ID_RE.match(cleaned):
             raise ValueError("session_id must contain only alphanumeric characters, '-' or '_'")
         return cleaned
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    """Single chunk returned from RBAC-filtered Qdrant retrieval."""
+
+    text: str
+    department: str
+    source_file: str
+    section: str
+    score: float
+    allowed_roles: List[str]
+    is_upload: bool = False
 
 
 class SourceCitation(BaseModel):

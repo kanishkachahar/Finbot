@@ -53,8 +53,12 @@ class Settings(BaseSettings):
     qdrant_collection: str = "finbot_docs"
 
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    rerank_top_n: int = 20
 
-    retrieval_mode: str = "hybrid"
+    retrieval_mode: str = "hybrid_rerank"
+    use_reranker: bool = True
+    database_url: str = ""
     top_k: int = 5
     use_mmr: bool = True
     mmr_lambda: float = 0.7
@@ -101,8 +105,8 @@ class Settings(BaseSettings):
             self.jwt_secret = _EPHEMERAL_DEV_SECRET
 
         rmode = self.retrieval_mode.strip().lower()
-        if rmode not in {"dense", "hybrid"}:
-            raise ValueError("RETRIEVAL_MODE must be 'dense' or 'hybrid'")
+        if rmode not in {"dense", "hybrid", "hybrid_rerank"}:
+            raise ValueError("RETRIEVAL_MODE must be 'dense', 'hybrid', or 'hybrid_rerank'")
         self.retrieval_mode = rmode
         return self
 

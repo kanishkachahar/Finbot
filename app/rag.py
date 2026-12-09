@@ -24,11 +24,13 @@ from app.analytics import (
     validate_and_execute_spec,
 )
 from app.audit import get_audit_logger
+from app.calc import try_calculate_query
 from app.config import get_settings
 from app.ingest import create_qdrant_client, get_embedding_model
 from app.rbac import build_qdrant_filter, get_allowed_departments
+from app.reranker import rerank_chunks
 from app.router import is_enterprise_domain_query, is_greeting_or_chitchat, route_query
-from app.schemas import SourceCitation
+from app.schemas import RetrievedChunk, SourceCitation
 from app.security import filter_output_for_role, inspect_prompt_injection
 from app.sparse import get_sparse_index
 
@@ -180,19 +182,6 @@ class _FusedCandidate:
     allowed_roles: List[str]
     dense_score: float
     rrf: float = 0.0
-    is_upload: bool = False
-
-
-@dataclass(frozen=True)
-class RetrievedChunk:
-    """Single chunk returned from RBAC-filtered Qdrant retrieval."""
-
-    text: str
-    department: str
-    source_file: str
-    section: str
-    score: float
-    allowed_roles: List[str]
     is_upload: bool = False
 
 
@@ -380,7 +369,8 @@ def retrieve_chunks(
     Supports:
       - 'dense': RBAC-filtered Qdrant cosine similarity + optional MMR diversity
       - 'hybrid': RBAC-filtered Qdrant dense search + RBAC-filtered BM25 sparse search
-                  fused via Reciprocal Rank Fusion (RRF, k=60).
+                  fused via Reciprocal Rank Fusion.
+      - 'hybrid_rerank': Hybrid RRF top-N followed by RBAC-verified CrossEncoder reranking.
     """
     settings = get_settings()
     k = top_k or settings.top_k
@@ -477,11 +467,12 @@ def retrieve_chunks(
             fused[pid] = entry
         entry.rrf += 1.0 / (rrf_k + rank)
 
+    candidate_limit = max(k, settings.rerank_top_n) if mode == "hybrid_rerank" else k
     ordered = sorted(
         fused.values(),
         key=lambda e: (e.rrf, e.dense_score),
         reverse=True,
-    )[:k]
+    )[:candidate_limit]
 
     chunks: List[RetrievedChunk] = []
     for item in ordered:
@@ -504,7 +495,15 @@ def retrieve_chunks(
                 is_upload=item.is_upload,
             )
         )
-    return chunks
+    if mode == "hybrid_rerank" and chunks:
+        return rerank_chunks(
+            query,
+            chunks,
+            top_k=k,
+            allowed_departments=allowed_depts,
+            role=role,
+        )
+    return chunks[:k]
 
 
 _FOLLOWUP_HINT_RE = re.compile(
@@ -842,6 +841,27 @@ def answer_query(
             history=history,
             allowed_depts=allowed_depts,
         )
+
+    calc_result = try_calculate_query(query)
+    if calc_result is not None:
+        calc_answer, calc_cite = calc_result
+        history_store.append_turn(username, sid, query, calc_answer)
+        audit.log_event(
+            username=username,
+            role=role,
+            session_id=sid,
+            query=query,
+            sources=[f"{calc_cite.department}/{calc_cite.source_file}#{calc_cite.section}"],
+            status="allowed_calculator",
+            retrieved_count=1,
+        )
+        return {
+            "answer": calc_answer,
+            "sources": [calc_cite],
+            "role": role,
+            "session_id": sid,
+            "retrieved_chunks": [],
+        }
 
     # Route numeric / aggregation questions to role-gated pandas analytics tool
     if route_query(query) == "analytics":
