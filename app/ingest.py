@@ -4,26 +4,40 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import logging
 import re
+import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import numpy as np
+import pypdfium2 as pdfium
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    MatchValue,
     PayloadSchemaType,
     PointIdsList,
     PointStruct,
     VectorParams,
 )
+from rapidocr_onnxruntime import RapidOCR
 from sentence_transformers import SentenceTransformer
 
 from app.config import get_settings
-from app.rbac import get_allowed_roles_for_department
+from app.rbac import build_qdrant_filter, get_allowed_roles_for_department
+from app.security import DEPARTMENT_FILE_OWNERS
+from app.sparse import reset_sparse_index
 
 logger = logging.getLogger("finbot.ingest")
 
@@ -35,6 +49,12 @@ EMBEDDING_DIM = 384
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SETEXT_UNDERLINE_RE = re.compile(r"^\s*(=|-){3,}\s*$")
 _WORD_OR_PUNCT_RE = re.compile(r"\S+")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+MAX_UPLOAD_FILENAME_LENGTH = 255
+ALLOWED_UPLOAD_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".pdf"}
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_OCR_PAGES = 20
+_OCR_TEXT_FALLBACK_THRESHOLD = 300
 
 
 @dataclass(frozen=True)
@@ -49,6 +69,8 @@ class ChunkRecord:
     allowed_roles: List[str]
     chunk_index: int
     content_hash: str
+    is_upload: bool = False
+    uploaded_at: float = 0.0
 
 
 def estimate_tokens(text: str) -> int:
@@ -195,19 +217,16 @@ def chunk_markdown(
     return output
 
 
-def chunk_csv(
-    path: Path,
+def chunk_csv_text(
+    text: str,
     max_tokens: int = TARGET_MAX_TOKENS,
     overlap_rows: int = 2,
 ) -> List[Tuple[str, str]]:
     """
-    Group CSV rows into token-bounded chunks, repeating the CSV header in every chunk.
+    Group CSV text rows into token-bounded chunks, repeating the CSV header in every chunk.
     Returns list of (section_label, chunk_text).
     """
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.reader(fh)
-        rows = list(reader)
-
+    rows = list(csv.reader(text.splitlines()))
     if not rows:
         return []
 
@@ -245,6 +264,105 @@ def chunk_csv(
         start = max(start + 1, end - overlap_rows)
 
     return chunks
+
+
+def chunk_csv(
+    path: Path,
+    max_tokens: int = TARGET_MAX_TOKENS,
+    overlap_rows: int = 2,
+) -> List[Tuple[str, str]]:
+    """
+    Read a CSV file and group rows into token-bounded chunks with repeated headers.
+    """
+    return chunk_csv_text(
+        path.read_text(encoding="utf-8"),
+        max_tokens=max_tokens,
+        overlap_rows=overlap_rows,
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_ocr_engine() -> RapidOCR:
+    """Return cached RapidOCR engine for scanned/image-embedded PDF fallback."""
+    return RapidOCR()
+
+
+def _ocr_pdf_page(pdf_doc: pdfium.PdfDocument, page_index: int) -> str:
+    """Render a PDF page to an image and extract text lines via RapidOCR."""
+    page = pdf_doc[page_index]
+    pil_img = page.render(scale=2.0).to_pil()
+    result, _ = _get_ocr_engine()(np.asarray(pil_img))
+    if not result:
+        return ""
+    lines = [str(item[1]).strip() for item in result if len(item) >= 2 and str(item[1]).strip()]
+    return "\n".join(lines).strip()
+
+
+def chunk_pdf_bytes(
+    content: bytes,
+    source_file: str,
+    max_tokens: int = TARGET_MAX_TOKENS,
+    overlap_tokens: int = OVERLAP_TOKENS,
+) -> List[Tuple[str, str]]:
+    """
+    Extract text page-by-page from PDF bytes (falling back to OCR for scanned or
+    image-embedded pages) and split into token-bounded overlapping chunks.
+    """
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            try:
+                if reader.decrypt("") == 0:
+                    raise ValueError("Encrypted PDF files are not supported.")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError("Encrypted PDF files are not supported.") from exc
+    except ValueError:
+        raise
+    except (PdfReadError, Exception) as exc:
+        raise ValueError("Invalid or unreadable PDF file.") from exc
+
+    pdf_doc: Optional[pdfium.PdfDocument] = None
+    ocr_pages_used = 0
+    output: List[Tuple[str, str]] = []
+    try:
+        for page_num, page in enumerate(reader.pages, start=1):
+            try:
+                page_text = (page.extract_text() or "").strip()
+            except Exception as exc:
+                raise ValueError("Invalid or unreadable PDF file.") from exc
+
+            try:
+                has_images = bool(page.images)
+            except Exception:
+                has_images = False
+
+            needs_ocr = (not page_text) or (has_images and len(page_text) < _OCR_TEXT_FALLBACK_THRESHOLD)
+            if needs_ocr and ocr_pages_used < MAX_OCR_PAGES:
+                try:
+                    if pdf_doc is None:
+                        pdf_doc = pdfium.PdfDocument(content)
+                    ocr_text = _ocr_pdf_page(pdf_doc, page_num - 1)
+                    ocr_pages_used += 1
+                    if ocr_text and len(ocr_text) > len(page_text):
+                        page_text = f"{ocr_text}\n\n{page_text}".strip() if page_text else ocr_text
+                except Exception as exc:
+                    logger.warning("PDF OCR fallback failed on %s page %d: %s", source_file, page_num, exc)
+
+            if not page_text:
+                continue
+            section = f"Page {page_num}"
+            prefixed = f"[{source_file} | {section}]\n{page_text}"
+            for piece in _split_long_block(prefixed, max_tokens=max_tokens, overlap_tokens=overlap_tokens):
+                output.append((section, piece))
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
+
+    if not output:
+        raise ValueError("Uploaded PDF contains no extractable text.")
+    return output
 
 
 def build_chunks_for_directory(data_dir: Path) -> List[ChunkRecord]:
@@ -340,6 +458,198 @@ def _batched(items: List[ChunkRecord], size: int) -> Iterable[List[ChunkRecord]]
         yield items[i : i + size]
 
 
+def _upsert_records(
+    qclient: QdrantClient,
+    collection_name: str,
+    records: List[ChunkRecord],
+    model: SentenceTransformer,
+    batch_size: int = 32,
+) -> None:
+    """Embed and upsert ChunkRecords into Qdrant in batches."""
+    for batch in _batched(records, batch_size):
+        embeddings = model.encode(
+            [r.text for r in batch],
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        point_structs = [
+            PointStruct(
+                id=rec.point_id,
+                vector=emb.tolist(),
+                payload={
+                    "text": rec.text,
+                    "department": rec.department,
+                    "source_file": rec.source_file,
+                    "section": rec.section,
+                    "allowed_roles": rec.allowed_roles,
+                    "chunk_index": rec.chunk_index,
+                    "content_hash": rec.content_hash,
+                    "is_upload": rec.is_upload,
+                    "uploaded_at": rec.uploaded_at,
+                },
+            )
+            for rec, emb in zip(batch, embeddings)
+        ]
+        qclient.upsert(collection_name=collection_name, points=point_structs)
+
+
+def validate_upload_filename(raw_filename: str) -> str:
+    """Validate and normalize an uploaded filename, rejecting path traversal and unsupported types."""
+    cleaned = unicodedata.normalize("NFKC", raw_filename).strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned.startswith("."):
+        raise ValueError("Invalid filename.")
+    if _CONTROL_CHAR_RE.search(cleaned):
+        raise ValueError("Filename contains invalid control characters.")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > MAX_UPLOAD_FILENAME_LENGTH:
+        raise ValueError(f"Filename exceeds maximum length of {MAX_UPLOAD_FILENAME_LENGTH} characters.")
+    suffix = Path(cleaned).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_UPLOAD_EXTENSIONS))
+        raise ValueError(f"Unsupported file type '{suffix}'. Allowed types: {allowed}")
+    if cleaned.lower() in {k.lower() for k in DEPARTMENT_FILE_OWNERS}:
+        raise ValueError(f"Cannot overwrite protected dataset file '{cleaned}'. Please rename the file.")
+    return cleaned
+
+
+def ingest_file_content(
+    *,
+    filename: str,
+    content: bytes,
+    department: str,
+    client: QdrantClient | None = None,
+    collection_name: str | None = None,
+    batch_size: int = 32,
+) -> Dict[str, Any]:
+    """Validate, chunk, embed, and upsert an uploaded document into Qdrant with RBAC metadata."""
+    safe_name = validate_upload_filename(filename)
+    if not content:
+        raise ValueError("Uploaded file is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
+
+    suffix = Path(safe_name).suffix.lower()
+    if suffix == ".pdf":
+        pieces = chunk_pdf_bytes(content, source_file=safe_name)
+    else:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Uploaded file must be valid UTF-8 text.") from exc
+
+        if suffix == ".csv":
+            pieces = chunk_csv_text(text)
+        else:
+            pieces = chunk_markdown(text, source_file=safe_name)
+
+    if not pieces:
+        raise ValueError("Uploaded file contains no indexable content.")
+
+    allowed_roles = get_allowed_roles_for_department(department)
+    uploaded_ts = time.time()
+    records = [
+        ChunkRecord(
+            point_id=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"upload::{department}::{safe_name}::{idx}")),
+            text=chunk_text,
+            department=department,
+            source_file=safe_name,
+            section=section,
+            allowed_roles=allowed_roles,
+            chunk_index=idx,
+            content_hash=hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:16],
+            is_upload=True,
+            uploaded_at=uploaded_ts,
+        )
+        for idx, (section, chunk_text) in enumerate(pieces)
+    ]
+
+    settings = get_settings()
+    target_collection = collection_name or settings.qdrant_collection
+    model = get_embedding_model()
+    vector_size = model.get_embedding_dimension() or EMBEDDING_DIM
+
+    owns_client = client is None
+    qclient = client or create_qdrant_client()
+    try:
+        ensure_collection(qclient, target_collection, vector_size=vector_size)
+        # Remove prior chunks for this uploaded (department, source_file) before upserting
+        qclient.delete(
+            collection_name=target_collection,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[
+                        FieldCondition(key="department", match=MatchValue(value=department)),
+                        FieldCondition(key="source_file", match=MatchValue(value=safe_name)),
+                        FieldCondition(key="is_upload", match=MatchValue(value=True)),
+                    ]
+                )
+            ),
+        )
+        _upsert_records(qclient, target_collection, records, model, batch_size=batch_size)
+        reset_sparse_index()
+        count_res = qclient.count(collection_name=target_collection, exact=True)
+        return {
+            "filename": safe_name,
+            "department": department,
+            "chunks_indexed": len(records),
+            "total_indexed": int(count_res.count),
+        }
+    finally:
+        if owns_client:
+            qclient.close()
+
+
+def list_uploaded_documents(
+    *,
+    role: str,
+    client: QdrantClient | None = None,
+    collection_name: str | None = None,
+) -> List[Dict[str, Any]]:
+    """List user-uploaded documents visible to the given RBAC role."""
+    settings = get_settings()
+    target_collection = collection_name or settings.qdrant_collection
+    owns_client = client is None
+    qclient = client or create_qdrant_client()
+    try:
+        existing = {c.name for c in qclient.get_collections().collections}
+        if target_collection not in existing:
+            return []
+
+        base_filter = build_qdrant_filter(role)
+        upload_filter = Filter(
+            must=[
+                *(base_filter.must or []),
+                FieldCondition(key="is_upload", match=MatchValue(value=True)),
+            ]
+        )
+        counts: Dict[Tuple[str, str], int] = {}
+        offset = None
+        while True:
+            points, next_offset = qclient.scroll(
+                collection_name=target_collection,
+                scroll_filter=upload_filter,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for pt in points:
+                payload = pt.payload or {}
+                key = (str(payload.get("department", "")), str(payload.get("source_file", "")))
+                counts[key] = counts.get(key, 0) + 1
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        return [
+            {"department": dept, "filename": fname, "chunks": cnt}
+            for (dept, fname), cnt in sorted(counts.items())
+        ]
+    finally:
+        if owns_client:
+            qclient.close()
+
+
 def run_ingestion(
     data_dir: Path | None = None,
     client: QdrantClient | None = None,
@@ -390,29 +700,7 @@ def run_ingestion(
                 points_selector=PointIdsList(points=list(stale_ids)),
             )
 
-        for batch in _batched(records, batch_size):
-            embeddings = model.encode(
-                [r.text for r in batch],
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-            point_structs = [
-                PointStruct(
-                    id=rec.point_id,
-                    vector=emb.tolist(),
-                    payload={
-                        "text": rec.text,
-                        "department": rec.department,
-                        "source_file": rec.source_file,
-                        "section": rec.section,
-                        "allowed_roles": rec.allowed_roles,
-                        "chunk_index": rec.chunk_index,
-                        "content_hash": rec.content_hash,
-                    },
-                )
-                for rec, emb in zip(batch, embeddings)
-            ]
-            qclient.upsert(collection_name=target_collection, points=point_structs)
+        _upsert_records(qclient, target_collection, records, model, batch_size=batch_size)
 
         count_res = qclient.count(collection_name=target_collection, exact=True)
         return {

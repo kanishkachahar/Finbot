@@ -43,6 +43,7 @@ class SparseDoc:
     allowed_roles: Tuple[str, ...]
     tokens: Tuple[str, ...]
     tf: Counter[str]
+    is_upload: bool = False
 
 
 class SparseBM25Index:
@@ -96,6 +97,7 @@ class SparseBM25Index:
                         allowed_roles=tuple(str(r) for r in (payload.get("allowed_roles") or ())),
                         tokens=toks,
                         tf=Counter(toks),
+                        is_upload=bool(payload.get("is_upload", False)),
                     )
                 )
             if next_offset is None:

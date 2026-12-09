@@ -105,3 +105,20 @@ class HealthResponse(BaseModel):
     retrieval_mode: str
     demo_mode: bool
     indexed_chunks: int
+
+
+class UploadResponse(BaseModel):
+    """Response returned after uploading and indexing a document."""
+
+    filename: str
+    department: str
+    chunks_indexed: int
+    total_indexed: int
+
+
+class UploadedDocumentInfo(BaseModel):
+    """Metadata summary for a user-uploaded document."""
+
+    filename: str
+    department: str
+    chunks: int

@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from typing import List, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.audit import sanitize_log_value
+from app.audit import get_audit_logger, sanitize_log_value
 from app.auth import authenticate_user, create_access_token, get_current_user
 from app.config import get_settings
+from app.ingest import MAX_UPLOAD_BYTES, ingest_file_content, list_uploaded_documents
 from app.rag import answer_query, get_history_store, get_qdrant_client
 from app.rbac import get_allowed_departments
 from app.schemas import (
@@ -23,6 +25,8 @@ from app.schemas import (
     HealthResponse,
     LoginRequest,
     TokenResponse,
+    UploadedDocumentInfo,
+    UploadResponse,
     UserInfo,
 )
 
@@ -142,6 +146,64 @@ def clear_chat(
     """Clear conversation history for the authenticated user's session."""
     get_history_store().clear(current_user["username"], session_id)
     return {"status": "cleared", "session_id": session_id}
+
+
+@app.post("/documents/upload", response_model=UploadResponse, tags=["Documents"])
+async def upload_document(
+    file: UploadFile = File(...),
+    department: Optional[str] = Form(default=None),
+    current_user: dict = Depends(get_current_user),
+) -> UploadResponse:
+    """Upload and index a document (.pdf, .md, .markdown, .txt, .csv) into an authorized department."""
+    username = current_user["username"]
+    role = current_user["role"]
+    allowed_depts = get_allowed_departments(role)
+
+    target_dept = (department or "").strip().lower()
+    if not target_dept:
+        non_general = [d for d in allowed_depts if d != "general"]
+        target_dept = non_general[0] if non_general else allowed_depts[0]
+
+    if target_dept not in allowed_depts:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{role}' is not authorized to upload documents to '{target_dept}'.",
+        )
+
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).",
+        )
+
+    try:
+        result = ingest_file_content(
+            filename=file.filename or "",
+            content=content,
+            department=target_dept,
+            client=get_qdrant_client(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    get_audit_logger().log_event(
+        username=username,
+        role=role,
+        session_id="upload",
+        query=f"upload:{result['filename']}->{target_dept}",
+        sources=[f"{target_dept}/{result['filename']}"],
+        status="uploaded",
+        retrieved_count=int(result["chunks_indexed"]),
+    )
+    return UploadResponse(**result)
+
+
+@app.get("/documents/uploads", response_model=List[UploadedDocumentInfo], tags=["Documents"])
+def get_uploaded_documents(current_user: dict = Depends(get_current_user)) -> List[UploadedDocumentInfo]:
+    """List uploaded documents visible to the authenticated user's role."""
+    items = list_uploaded_documents(role=current_user["role"], client=get_qdrant_client())
+    return [UploadedDocumentInfo(**item) for item in items]
 
 
 @app.get("/health", response_model=HealthResponse, tags=["Health"])

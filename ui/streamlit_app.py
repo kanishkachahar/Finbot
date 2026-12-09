@@ -56,6 +56,7 @@ def _init_state() -> None:
         "session_id": str(uuid.uuid4()),
         "messages": [],
         "top_k": 5,
+        "uploaded_docs": [],
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -79,12 +80,21 @@ def _login(username: str, password: str) -> Optional[str]:
             me_resp.raise_for_status()
             me_data = me_resp.json()
 
+            uploads_data: List[Dict[str, Any]] = []
+            try:
+                up_resp = client.get(f"{API_BASE_URL}/documents/uploads", headers=headers)
+                if up_resp.status_code == 200:
+                    uploads_data = up_resp.json()
+            except httpx.HTTPError:
+                pass
+
         st.session_state.token = token_data["access_token"]
         st.session_state.username = me_data["username"]
         st.session_state.role = me_data["role"]
         st.session_state.allowed_departments = me_data["allowed_departments"]
         st.session_state.session_id = str(uuid.uuid4())
         st.session_state.messages = []
+        st.session_state.uploaded_docs = uploads_data
         return None
     except httpx.ConnectError:
         return f"Unable to reach FinBot API at {API_BASE_URL}. Ensure the backend server is running."
@@ -110,6 +120,31 @@ def _send_chat(message: str, top_k: int) -> Dict[str, Any]:
         return resp.json()
 
 
+def _upload_document(filename: str, content: bytes, content_type: str, department: str) -> Dict[str, Any]:
+    headers = {"Authorization": f"Bearer {st.session_state.token}"}
+    files = {"file": (filename, content, content_type or "application/octet-stream")}
+    data = {"department": department}
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post(f"{API_BASE_URL}/documents/upload", files=files, data=data, headers=headers)
+        if resp.status_code == 401:
+            raise PermissionError("Your session has expired. Please log in again.")
+        if resp.status_code >= 400:
+            detail = (
+                resp.json().get("detail", resp.text)
+                if resp.headers.get("content-type", "").startswith("application/json")
+                else resp.text
+            )
+            raise RuntimeError(detail)
+        result = resp.json()
+        try:
+            up_resp = client.get(f"{API_BASE_URL}/documents/uploads", headers=headers)
+            if up_resp.status_code == 200:
+                st.session_state.uploaded_docs = up_resp.json()
+        except httpx.HTTPError:
+            pass
+        return result
+
+
 def _clear_chat() -> None:
     if st.session_state.token:
         try:
@@ -132,6 +167,7 @@ def _logout() -> None:
     st.session_state.username = None
     st.session_state.role = None
     st.session_state.allowed_departments = []
+    st.session_state.uploaded_docs = []
 
 
 def _render_role_badge(role: str) -> None:
@@ -188,6 +224,14 @@ def _render_chat_page() -> None:
         depts = ", ".join(f"`{d}`" for d in st.session_state.allowed_departments)
         st.markdown(f"**Permitted Collections:** {depts}")
         st.divider()
+        allowed_depts = st.session_state.allowed_departments or ["general"]
+        target_dept = st.selectbox("Upload Department", options=allowed_depts, key="upload_dept")
+        if st.session_state.uploaded_docs:
+            st.caption("Uploaded Docs (accessible to your role):")
+            for doc in st.session_state.uploaded_docs:
+                st.markdown(f"- `{doc['department']}/{doc['filename']}` ({doc['chunks']} chunks)")
+
+        st.divider()
         st.session_state.top_k = st.slider("Top-K Chunks", min_value=1, max_value=10, value=st.session_state.top_k)
 
         col1, col2 = st.columns(2)
@@ -207,7 +251,7 @@ def _render_chat_page() -> None:
         st.write("")
         _render_role_badge(st.session_state.role or "general")
 
-    st.caption("Answers are strictly grounded in documents your role is authorized to access.")
+    st.caption("Chat generally or ask questions grounded in documents your role is authorized to access.")
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
@@ -221,35 +265,89 @@ def _render_chat_page() -> None:
                             f"*{src['section']}* (score: `{src['score']:.3f}`)"
                         )
 
-    prompt = st.chat_input("Ask a question about FinSolve policies, reports, or docs...")
-    if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
+    submission = st.chat_input(
+        "Chat, ask about FinSolve docs, or attach a file (.pdf, .md, .txt, .csv)...",
+        accept_file="multiple",
+        file_type=["pdf", "md", "markdown", "txt", "csv"],
+    )
+    if submission:
+        if isinstance(submission, str):
+            typed_text = submission.strip()
+            attached_files: List[Any] = []
+        else:
+            typed_text = (getattr(submission, "text", "") or "").strip()
+            attached_files = list(getattr(submission, "files", []) or [])
 
-        with st.chat_message("assistant"):
-            with st.spinner("Searching authorized documents..."):
-                try:
-                    data = _send_chat(prompt, top_k=st.session_state.top_k)
-                    answer = data["answer"]
-                    sources = data.get("sources", [])
-                    st.markdown(answer)
-                    if sources:
-                        with st.expander(f"Sources ({len(sources)})"):
-                            for src in sources:
-                                st.markdown(
-                                    f"- **{src['department']}** / `{src['source_file']}` — "
-                                    f"*{src['section']}* (score: `{src['score']:.3f}`)"
-                                )
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": answer, "sources": sources}
-                    )
-                except PermissionError as exc:
-                    st.error(str(exc))
-                except httpx.ConnectError:
-                    st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
-                except Exception as exc:
-                    st.error(f"Request failed: {exc}")
+        attached_names: List[str] = []
+        upload_ok = True
+        if attached_files:
+            with st.spinner("Indexing attached file(s)..."):
+                for fobj in attached_files:
+                    try:
+                        res = _upload_document(
+                            filename=fobj.name,
+                            content=fobj.getvalue(),
+                            content_type=getattr(fobj, "type", None) or "application/octet-stream",
+                            department=target_dept,
+                        )
+                        attached_names.append(res["filename"])
+                    except PermissionError as exc:
+                        st.error(str(exc))
+                        upload_ok = False
+                        break
+                    except httpx.ConnectError:
+                        st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
+                        upload_ok = False
+                        break
+                    except Exception as exc:
+                        st.error(f"Upload failed for '{fobj.name}': {exc}")
+                        upload_ok = False
+                        break
+
+        if upload_ok and (typed_text or attached_names):
+            if attached_names:
+                attachment_badge = ", ".join(f"`{name}`" for name in attached_names)
+                display_prompt = (
+                    f"📎 Uploaded to `{target_dept}`: {attachment_badge}\n\n{typed_text}"
+                    if typed_text
+                    else f"📎 Uploaded to `{target_dept}`: {attachment_badge} — Explain this document."
+                )
+                query_prompt = (
+                    f"Regarding the uploaded file '{attached_names[-1]}': {typed_text}"
+                    if typed_text
+                    else f"Explain and summarize the uploaded document '{attached_names[-1]}'."
+                )
+            else:
+                display_prompt = typed_text
+                query_prompt = typed_text
+
+            st.session_state.messages.append({"role": "user", "content": display_prompt})
+            with st.chat_message("user"):
+                st.markdown(display_prompt)
+
+            with st.chat_message("assistant"):
+                with st.spinner("Thinking..."):
+                    try:
+                        data = _send_chat(query_prompt, top_k=st.session_state.top_k)
+                        answer = data["answer"]
+                        sources = data.get("sources", [])
+                        st.markdown(answer)
+                        if sources:
+                            with st.expander(f"Sources ({len(sources)})"):
+                                for src in sources:
+                                    st.markdown(
+                                        f"- **{src['department']}** / `{src['source_file']}` — "
+                                        f"*{src['section']}* (score: `{src['score']:.3f}`)"
+                                    )
+                        st.session_state.messages.append(
+                            {"role": "assistant", "content": answer, "sources": sources}
+                        )
+                    except PermissionError as exc:
+                        st.error(str(exc))
+                    except httpx.ConnectError:
+                        st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
+                    except Exception as exc:
+                        st.error(f"Request failed: {exc}")
 
 
 def main() -> None:

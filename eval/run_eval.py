@@ -20,6 +20,7 @@ from app.rag import (
     REFUSAL_MESSAGE,
     answer_query,
     get_history_store,
+    post_json_with_retry,
     retrieve_chunks,
     set_qdrant_client,
 )
@@ -93,9 +94,8 @@ def _llm_judge(
                 "seed": 42,
                 "max_tokens": 80,
             }
-            resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
-            resp.raise_for_status()
-            raw = resp.json()["choices"][0]["message"]["content"]
+            data = post_json_with_retry(url, json_payload=payload, headers=headers, timeout=30.0)
+            raw = data["choices"][0]["message"]["content"]
         elif provider == "openai":
             url = settings.openai_base_url.rstrip("/") + "/chat/completions"
             headers = {"Authorization": f"Bearer {settings.openai_api_key}", "Content-Type": "application/json"}
@@ -106,9 +106,8 @@ def _llm_judge(
                 "seed": 42,
                 "max_tokens": 80,
             }
-            resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
-            resp.raise_for_status()
-            raw = resp.json()["choices"][0]["message"]["content"]
+            data = post_json_with_retry(url, json_payload=payload, headers=headers, timeout=30.0)
+            raw = data["choices"][0]["message"]["content"]
         elif provider == "ollama":
             url = settings.ollama_base_url.rstrip("/") + "/api/chat"
             payload = {
