@@ -26,6 +26,24 @@ services:
         condition: service_healthy
     restart: "no"
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: finbot-postgres
+    environment:
+      POSTGRES_DB: finbot
+      POSTGRES_USER: finbot
+      POSTGRES_PASSWORD: finbot_local_postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./sql/rls_demo.sql:/docker-entrypoint-initdb.d/01_rls_demo.sql:ro
+      - pg_storage:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finbot -d finbot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   api:
     build: .
     container_name: finbot-api
@@ -34,6 +52,7 @@ services:
     environment:
       QDRANT_URL: http://qdrant:6333
       QDRANT_PATH: ""
+      DATABASE_URL: postgresql://finbot:finbot_local_postgres@postgres:5432/finbot
     ports:
       - "8000:8000"
     volumes:
@@ -41,6 +60,8 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     depends_on:
       qdrant:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
       ingest:
         condition: service_completed_successfully
@@ -60,3 +81,4 @@ services:
 
 volumes:
   qdrant_storage:
+  pg_storage:
