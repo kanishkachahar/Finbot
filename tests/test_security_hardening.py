@@ -29,7 +29,7 @@ def test_a1_non_dev_refuses_missing_or_short_jwt_secret() -> None:
     with pytest.raises(ValueError):
         Settings(app_env="production", jwt_secret="change-this-to-something-placeholder-32bytes")
 
-    ok = Settings(app_env="production", jwt_secret="a" * 40)
+    ok = Settings(app_env="production", demo_mode=False, jwt_secret="a" * 40)
     assert len(ok.jwt_secret) == 40
 
 
@@ -388,3 +388,31 @@ def test_rate_limiter_concurrent_failures_trigger_lockout(
     # Subsequent valid login is also locked out
     after = api_client.post("/auth/login", json={"username": "Bruce", "password": "securepass"})
     assert after.status_code == 429
+
+
+def test_production_startup_blocks_demo_mode_and_cors_wildcard() -> None:
+    strong_secret = "x" * 40
+    with pytest.raises(ValueError, match="DEMO_MODE=true"):
+        Settings(app_env="production", demo_mode=True, jwt_secret=strong_secret)
+
+    allowed_demo = Settings(
+        app_env="production",
+        demo_mode=True,
+        allow_demo_in_production=True,
+        jwt_secret=strong_secret,
+    )
+    assert allowed_demo.demo_mode is True
+
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
+        Settings(app_env="production", demo_mode=False, cors_origins="*", jwt_secret=strong_secret)
+
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
+        Settings(
+            app_env="staging",
+            demo_mode=False,
+            cors_origins="https://app.example.com, *",
+            jwt_secret=strong_secret,
+        )
+
+    ok_dev = Settings(app_env="development", demo_mode=True, cors_origins="*")
+    assert ok_dev.cors_origin_list == ["*"]

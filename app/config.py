@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     demo_mode: bool = False
+    allow_demo_in_production: bool = False
     log_level: str = "INFO"
 
     jwt_secret: str = Field(
@@ -115,6 +116,14 @@ class Settings(BaseSettings):
             if not secret or len(secret) < 32 or has_weak_marker:
                 raise ValueError(
                     "JWT_SECRET (min 32 random chars) is required when APP_ENV is not development/test"
+                )
+            if self.demo_mode and not self.allow_demo_in_production:
+                raise ValueError(
+                    "DEMO_MODE=true is disallowed when APP_ENV is not development/test unless ALLOW_DEMO_IN_PRODUCTION=true"
+                )
+            if any("*" in origin for origin in self.cors_origin_list):
+                raise ValueError(
+                    "Wildcard CORS_ORIGINS ('*') is disallowed when APP_ENV is not development/test"
                 )
         elif not secret:
             self.jwt_secret = _EPHEMERAL_DEV_SECRET
