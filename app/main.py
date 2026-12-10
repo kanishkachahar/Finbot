@@ -16,9 +16,15 @@ from fastapi.responses import JSONResponse
 from app.audit import get_audit_logger, sanitize_log_value
 from app.auth import authenticate_user, create_access_token, get_current_user
 from app.config import get_settings
-from app.ingest import MAX_UPLOAD_BYTES, ingest_file_content, list_uploaded_documents
+from app.ingest import (
+    MAX_UPLOAD_BYTES,
+    UploadInjectionError,
+    UploadOwnershipError,
+    ingest_file_content,
+    list_uploaded_documents,
+)
 from app.rag import answer_query, get_history_store, get_qdrant_client
-from app.rbac import get_allowed_departments
+from app.rbac import get_allowed_departments, get_upload_departments
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -26,6 +32,7 @@ from app.schemas import (
     LoginRequest,
     TokenResponse,
     UploadedDocumentInfo,
+    UploadPermissionsResponse,
     UploadResponse,
     UserInfo,
 )
@@ -154,17 +161,23 @@ async def upload_document(
     department: Optional[str] = Form(default=None),
     current_user: dict = Depends(get_current_user),
 ) -> UploadResponse:
-    """Upload and index a document (.pdf, .md, .markdown, .txt, .csv) into an authorized department."""
+    """Upload and index a document (.pdf, .md, .markdown, .txt, .csv) into an upload-permitted department."""
     username = current_user["username"]
     role = current_user["role"]
-    allowed_depts = get_allowed_departments(role)
+    upload_depts = get_upload_departments(role)
+
+    if not upload_depts:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{role}' is not authorized to upload documents.",
+        )
 
     target_dept = (department or "").strip().lower()
     if not target_dept:
-        non_general = [d for d in allowed_depts if d != "general"]
-        target_dept = non_general[0] if non_general else allowed_depts[0]
+        non_general = [d for d in upload_depts if d != "general"]
+        target_dept = non_general[0] if non_general else upload_depts[0]
 
-    if target_dept not in allowed_depts:
+    if target_dept not in upload_depts:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role '{role}' is not authorized to upload documents to '{target_dept}'.",
@@ -182,8 +195,31 @@ async def upload_document(
             filename=file.filename or "",
             content=content,
             department=target_dept,
+            uploaded_by=username,
             client=get_qdrant_client(),
         )
+    except UploadOwnershipError as exc:
+        get_audit_logger().log_event(
+            username=username,
+            role=role,
+            session_id="upload",
+            query=f"upload_overwrite_denied:{sanitize_log_value(file.filename or '', 80)}->{target_dept}",
+            sources=[],
+            status="upload_denied_ownership",
+            retrieved_count=0,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except UploadInjectionError as exc:
+        get_audit_logger().log_event(
+            username=username,
+            role=role,
+            session_id="upload",
+            query=f"upload_injection_blocked:{sanitize_log_value(file.filename or '', 80)}->{target_dept}",
+            sources=[],
+            status="upload_rejected_injection",
+            retrieved_count=0,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -197,6 +233,13 @@ async def upload_document(
         retrieved_count=int(result["chunks_indexed"]),
     )
     return UploadResponse(**result)
+
+
+@app.get("/documents/upload-permissions", response_model=UploadPermissionsResponse, tags=["Documents"])
+def get_upload_permissions(current_user: dict = Depends(get_current_user)) -> UploadPermissionsResponse:
+    """Return departments the authenticated user's role is authorized to upload documents into."""
+    role = current_user["role"]
+    return UploadPermissionsResponse(role=role, upload_departments=get_upload_departments(role))
 
 
 @app.get("/documents/uploads", response_model=List[UploadedDocumentInfo], tags=["Documents"])

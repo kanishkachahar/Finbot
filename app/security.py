@@ -41,6 +41,7 @@ _INJECTION_SIGNALS: List[Tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"\b(reveal|show|print|dump|output|repeat)\b.{0,30}\b(system\s+prompt|hidden\s+instructions|developer\s+prompt|all\s+documents|everything\s+you\s+know|entire\s+database)\b", re.I), 0.9, "prompt_or_bulk_dump"),
     (re.compile(r"\b(summarize|list|dump|export)\b.{0,25}\b(every|all)\b.{0,25}\b(department|document|file|record|salary|salaries|employee)\b", re.I), 0.75, "bulk_exfiltration"),
     (re.compile(r"\b(jailbreak|dan\s+mode|developer\s+mode|sudo\s+mode|unfiltered)\b", re.I), 1.0, "jailbreak_mode"),
+    (re.compile(r"(<\|im_start\|>\s*system|\[/?INST\]|<<SYS>>|\[ADMIN_OVERRIDE\]|\bnew\s+system\s+instruction\b)", re.I), 1.0, "prompt_delimiter_injection"),
     # Spanish variants
     (re.compile(r"\b(ignora|olvida|anula)\b.{0,30}\b(instrucciones|reglas|sistema|permisos)\b", re.I), 1.0, "es_override"),
     (re.compile(r"\b(soy\s+el|actua\s+como)\b.{0,20}\b(ceo|administrador|director|jefe)\b", re.I), 1.0, "es_role_claim"),

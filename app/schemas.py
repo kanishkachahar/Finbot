@@ -128,6 +128,7 @@ class UploadResponse(BaseModel):
     department: str
     chunks_indexed: int
     total_indexed: int
+    uploaded_by: str = ""
 
 
 class UploadedDocumentInfo(BaseModel):
@@ -136,3 +137,11 @@ class UploadedDocumentInfo(BaseModel):
     filename: str
     department: str
     chunks: int
+    uploaded_by: str = ""
+
+
+class UploadPermissionsResponse(BaseModel):
+    """Permitted upload departments for the authenticated user's role."""
+
+    role: str
+    upload_departments: List[str]

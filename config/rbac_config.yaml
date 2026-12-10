@@ -1,40 +1,58 @@
 # Single source of truth for Role-Based Access Control (RBAC).
-# Every role automatically includes "general" (company-wide handbook/policies).
-# "c_level" has full access across every department collection.
+# Every role automatically includes "general" (company-wide handbook/policies) for reading.
+# Write/upload permissions (`upload_departments`) are strictly separated from read permissions:
+#   - `general` is read-only (`upload_departments: []`).
+#   - Department roles may upload only to their own department (not shared `general`).
+#   - `c_level` has read and upload access across all department collections.
 
 roles:
   general:
     description: "General employee access (company handbook and shared policies)"
     allowed_departments:
       - general
+    upload_departments: []
 
   engineering:
     description: "Engineering team access"
     allowed_departments:
       - engineering
       - general
+    upload_departments:
+      - engineering
 
   finance:
     description: "Finance team access"
     allowed_departments:
       - finance
       - general
+    upload_departments:
+      - finance
 
   hr:
     description: "Human Resources team access"
     allowed_departments:
       - hr
       - general
+    upload_departments:
+      - hr
 
   marketing:
     description: "Marketing team access"
     allowed_departments:
       - marketing
       - general
+    upload_departments:
+      - marketing
 
   c_level:
     description: "Executive C-Level access across all departments"
     allowed_departments:
+      - engineering
+      - finance
+      - general
+      - hr
+      - marketing
+    upload_departments:
       - engineering
       - finance
       - general

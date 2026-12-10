@@ -34,9 +34,13 @@ def load_rbac_config(config_path: str | None = None) -> Dict[str, dict]:
         depts = entry.get("allowed_departments") if isinstance(entry, dict) else None
         if not isinstance(depts, list) or not depts:
             raise RBACPolicyError(f"Role '{role_name}' must specify allowed_departments")
+        raw_upload_depts = entry.get("upload_departments", [])
+        if not isinstance(raw_upload_depts, list):
+            raise RBACPolicyError(f"Role '{role_name}' upload_departments must be a list")
         normalized[role_name] = {
             "description": str(entry.get("description", "")),
             "allowed_departments": [str(d).strip() for d in depts],
+            "upload_departments": [str(d).strip() for d in raw_upload_depts if str(d).strip()],
         }
     return normalized
 
@@ -47,11 +51,24 @@ def list_roles() -> List[str]:
 
 
 def get_allowed_departments(role: str) -> List[str]:
-    """Return permitted departments for a verified role. Fails closed on unknown roles."""
+    """Return permitted read departments for a verified role. Fails closed on unknown roles."""
     roles = load_rbac_config()
     if role not in roles:
         raise RBACPolicyError(f"Unknown role '{role}' rejected by RBAC policy")
     return list(roles[role]["allowed_departments"])
+
+
+def get_upload_departments(role: str) -> List[str]:
+    """Return permitted upload departments for a verified role. Fails closed on unknown roles."""
+    roles = load_rbac_config()
+    if role not in roles:
+        raise RBACPolicyError(f"Unknown role '{role}' rejected by RBAC policy")
+    return list(roles[role]["upload_departments"])
+
+
+def can_upload_to_department(role: str, department: str) -> bool:
+    """Return True if the verified role is explicitly permitted to upload to `department`."""
+    return department.strip().lower() in {d.lower() for d in get_upload_departments(role)}
 
 
 def get_allowed_roles_for_department(department: str) -> List[str]:

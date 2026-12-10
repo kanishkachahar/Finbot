@@ -53,6 +53,7 @@ def _init_state() -> None:
         "username": None,
         "role": None,
         "allowed_departments": [],
+        "upload_departments": [],
         "session_id": str(uuid.uuid4()),
         "messages": [],
         "top_k": 5,
@@ -88,10 +89,19 @@ def _login(username: str, password: str) -> Optional[str]:
             except httpx.HTTPError:
                 pass
 
+            upload_depts: List[str] = []
+            try:
+                perm_resp = client.get(f"{API_BASE_URL}/documents/upload-permissions", headers=headers)
+                if perm_resp.status_code == 200:
+                    upload_depts = list(perm_resp.json().get("upload_departments", []))
+            except httpx.HTTPError:
+                pass
+
         st.session_state.token = token_data["access_token"]
         st.session_state.username = me_data["username"]
         st.session_state.role = me_data["role"]
         st.session_state.allowed_departments = me_data["allowed_departments"]
+        st.session_state.upload_departments = upload_depts
         st.session_state.session_id = str(uuid.uuid4())
         st.session_state.messages = []
         st.session_state.uploaded_docs = uploads_data
@@ -167,6 +177,7 @@ def _logout() -> None:
     st.session_state.username = None
     st.session_state.role = None
     st.session_state.allowed_departments = []
+    st.session_state.upload_departments = []
     st.session_state.uploaded_docs = []
 
 
@@ -224,12 +235,17 @@ def _render_chat_page() -> None:
         depts = ", ".join(f"`{d}`" for d in st.session_state.allowed_departments)
         st.markdown(f"**Permitted Collections:** {depts}")
         st.divider()
-        allowed_depts = st.session_state.allowed_departments or ["general"]
-        target_dept = st.selectbox("Upload Department", options=allowed_depts, key="upload_dept")
+        upload_depts = st.session_state.upload_departments
+        target_dept: Optional[str] = None
+        if upload_depts:
+            target_dept = st.selectbox("Upload Department", options=upload_depts, key="upload_dept")
+        else:
+            st.caption("Uploads: read-only for your role.")
         if st.session_state.uploaded_docs:
             st.caption("Uploaded Docs (accessible to your role):")
             for doc in st.session_state.uploaded_docs:
-                st.markdown(f"- `{doc['department']}/{doc['filename']}` ({doc['chunks']} chunks)")
+                owner = f" by `{doc['uploaded_by']}`" if doc.get("uploaded_by") else ""
+                st.markdown(f"- `{doc['department']}/{doc['filename']}`{owner} ({doc['chunks']} chunks)")
 
         st.divider()
         st.session_state.top_k = st.slider("Top-K Chunks", min_value=1, max_value=10, value=st.session_state.top_k)
@@ -281,28 +297,32 @@ def _render_chat_page() -> None:
         attached_names: List[str] = []
         upload_ok = True
         if attached_files:
-            with st.spinner("Indexing attached file(s)..."):
-                for fobj in attached_files:
-                    try:
-                        res = _upload_document(
-                            filename=fobj.name,
-                            content=fobj.getvalue(),
-                            content_type=getattr(fobj, "type", None) or "application/octet-stream",
-                            department=target_dept,
-                        )
-                        attached_names.append(res["filename"])
-                    except PermissionError as exc:
-                        st.error(str(exc))
-                        upload_ok = False
-                        break
-                    except httpx.ConnectError:
-                        st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
-                        upload_ok = False
-                        break
-                    except Exception as exc:
-                        st.error(f"Upload failed for '{fobj.name}': {exc}")
-                        upload_ok = False
-                        break
+            if not target_dept:
+                st.error("Your role does not have permission to upload documents.")
+                upload_ok = False
+            else:
+                with st.spinner("Indexing attached file(s)..."):
+                    for fobj in attached_files:
+                        try:
+                            res = _upload_document(
+                                filename=fobj.name,
+                                content=fobj.getvalue(),
+                                content_type=getattr(fobj, "type", None) or "application/octet-stream",
+                                department=target_dept,
+                            )
+                            attached_names.append(res["filename"])
+                        except PermissionError as exc:
+                            st.error(str(exc))
+                            upload_ok = False
+                            break
+                        except httpx.ConnectError:
+                            st.error(f"Cannot connect to FinBot API at {API_BASE_URL}.")
+                            upload_ok = False
+                            break
+                        except Exception as exc:
+                            st.error(f"Upload failed for '{fobj.name}': {exc}")
+                            upload_ok = False
+                            break
 
         if upload_ok and (typed_text or attached_names):
             if attached_names:

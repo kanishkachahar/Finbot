@@ -36,14 +36,13 @@ from sentence_transformers import SentenceTransformer
 
 from app.config import get_settings
 from app.rbac import build_qdrant_filter, get_allowed_roles_for_department
-from app.security import DEPARTMENT_FILE_OWNERS
+from app.security import DEPARTMENT_FILE_OWNERS, inspect_prompt_injection
 from app.sparse import reset_sparse_index
 
 logger = logging.getLogger("finbot.ingest")
 
-TARGET_MIN_TOKENS = 500
-TARGET_MAX_TOKENS = 750
-OVERLAP_TOKENS = 75
+DEFAULT_OVERLAP_TOKENS = 32
+OVERLAP_TOKENS = DEFAULT_OVERLAP_TOKENS
 EMBEDDING_DIM = 384
 
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -55,6 +54,14 @@ ALLOWED_UPLOAD_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".pdf"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_OCR_PAGES = 20
 _OCR_TEXT_FALLBACK_THRESHOLD = 300
+
+
+class UploadOwnershipError(PermissionError):
+    """Raised when a user attempts to overwrite another user's uploaded file."""
+
+
+class UploadInjectionError(ValueError):
+    """Raised when an uploaded document contains prompt-injection content."""
 
 
 @dataclass(frozen=True)
@@ -71,12 +78,26 @@ class ChunkRecord:
     content_hash: str
     is_upload: bool = False
     uploaded_at: float = 0.0
+    uploaded_by: str = ""
 
 
-def estimate_tokens(text: str) -> int:
-    """Approximate token count (~1.3 tokens per whitespace-separated word)."""
-    words = len(_WORD_OR_PUNCT_RE.findall(text))
-    return max(1, int(round(words * 1.3))) if words else 0
+def get_model_max_seq_length(model: SentenceTransformer | None = None) -> int:
+    """Return the embedding model's maximum sequence length (in model tokens)."""
+    active_model = model or get_embedding_model()
+    return int(getattr(active_model, "max_seq_length", 256) or 256)
+
+
+def count_model_tokens(
+    text: str,
+    *,
+    model: SentenceTransformer | None = None,
+    include_special_tokens: bool = True,
+) -> int:
+    """Count exact tokens using the active embedding model's own tokenizer."""
+    if not text:
+        return 0
+    active_model = model or get_embedding_model()
+    return len(active_model.tokenizer.encode(text, add_special_tokens=include_special_tokens))
 
 
 def split_markdown_by_headings(text: str) -> List[Tuple[str, str]]:
@@ -137,93 +158,209 @@ def split_markdown_by_headings(text: str) -> List[Tuple[str, str]]:
     return sections
 
 
-def _split_long_block(text: str, max_tokens: int, overlap_tokens: int) -> List[str]:
-    """Split an oversized text block into token-bounded overlapping segments."""
-    if estimate_tokens(text) <= max_tokens:
-        return [text.strip()]
+def _fit_prefix_words(
+    words: List[str],
+    start_idx: int,
+    header: str,
+    max_tokens: int,
+    tok_len: Any,
+) -> int:
+    """Find the largest end index (> start_idx) whose joined words + header fit in max_tokens."""
+    def assemble(span: str) -> str:
+        return f"{header}\n{span}".strip() if header else span.strip()
+
+    lo = start_idx + 1
+    hi = len(words)
+    best = start_idx
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = assemble(" ".join(words[start_idx:mid]))
+        if tok_len(candidate) <= max_tokens:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _split_oversized_unit(
+    unit: str,
+    header: str,
+    max_tokens: int,
+    tok_len: Any,
+) -> List[str]:
+    """Split an oversized unit by sentences, words, or characters so each piece + header <= max_tokens."""
+    def assemble(span: str) -> str:
+        return f"{header}\n{span}".strip() if header else span.strip()
+
+    if tok_len(assemble(unit)) <= max_tokens:
+        return [unit]
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", unit) if s.strip()]
+    if len(sentences) > 1:
+        pieces: List[str] = []
+        for sent in sentences:
+            if tok_len(assemble(sent)) <= max_tokens:
+                pieces.append(sent)
+            else:
+                pieces.extend(_split_oversized_unit(sent, header, max_tokens, tok_len))
+        return pieces
+
+    words = unit.split()
+    pieces = []
+    idx = 0
+    while idx < len(words):
+        end = _fit_prefix_words(words, idx, header, max_tokens, tok_len)
+        if end > idx:
+            pieces.append(" ".join(words[idx:end]))
+            idx = end
+            continue
+
+        # Single token/word exceeds max_tokens even alone: slice by characters via binary search
+        word = words[idx]
+        c_idx = 0
+        while c_idx < len(word):
+            lo, hi = c_idx + 1, len(word)
+            c_best = c_idx
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if tok_len(assemble(word[c_idx:mid])) <= max_tokens:
+                    c_best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if c_best == c_idx:
+                c_best = c_idx + 1
+            pieces.append(word[c_idx:c_best])
+            c_idx = c_best
+        idx += 1
+
+    return pieces
+
+
+def _split_long_block(
+    text: str,
+    max_tokens: int,
+    overlap_tokens: int,
+    *,
+    header: str = "",
+    model: SentenceTransformer | None = None,
+) -> List[str]:
+    """
+    Split a text block into chunks measured by the embedding model's tokenizer
+    so every emitted chunk (including its header and special tokens) fits within max_tokens.
+    """
+    active_model = model or get_embedding_model()
+    tokenizer = active_model.tokenizer
+    model_limit = get_model_max_seq_length(active_model)
+    effective_max = min(max_tokens, model_limit)
+
+    def tok_len(s: str) -> int:
+        return len(tokenizer.encode(s, add_special_tokens=True))
+
+    active_header = header.strip()
+    # Guard against pathologically long headers starving all body tokens
+    if active_header and tok_len(f"{active_header}\nx") > effective_max:
+        budget = max(16, effective_max // 4)
+        while active_header and tok_len(f"{active_header}\nx") > effective_max and len(active_header) > budget:
+            active_header = active_header[: max(0, len(active_header) - 16)].rstrip()
+
+    def assemble(body_text: str) -> str:
+        cleaned = body_text.strip()
+        if not active_header:
+            return cleaned
+        return f"{active_header}\n{cleaned}" if cleaned else active_header
+
+    if tok_len(assemble(text)) <= effective_max:
+        return [assemble(text)]
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     units: List[str] = []
     for para in paragraphs:
-        if estimate_tokens(para) <= max_tokens:
+        if tok_len(assemble(para)) <= effective_max:
             units.append(para)
         else:
-            # Break long paragraph by lines or sentences
             sub_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
             for ln in sub_lines:
-                if estimate_tokens(ln) <= max_tokens:
+                if tok_len(assemble(ln)) <= effective_max:
                     units.append(ln)
                 else:
-                    words = ln.split()
-                    step_words = max(50, int(max_tokens / 1.3))
-                    overlap_words = max(10, int(overlap_tokens / 1.3))
-                    idx = 0
-                    while idx < len(words):
-                        units.append(" ".join(words[idx : idx + step_words]))
-                        if idx + step_words >= len(words):
-                            break
-                        idx += max(1, step_words - overlap_words)
+                    units.extend(_split_oversized_unit(ln, active_header, effective_max, tok_len))
+
+    header_toks = tok_len(active_header) if active_header else int(tokenizer.num_special_tokens_to_add(pair=False))
+    effective_overlap = min(max(0, overlap_tokens), max(0, (effective_max - header_toks) // 3))
 
     chunks: List[str] = []
     current: List[str] = []
-    current_toks = 0
 
     for unit in units:
-        u_toks = estimate_tokens(unit)
-        if current and current_toks + u_toks > max_tokens:
-            chunks.append("\n\n".join(current))
-            # Keep trailing units up to overlap_tokens
+        candidate = "\n\n".join([*current, unit]) if current else unit
+        if current and tok_len(assemble(candidate)) > effective_max:
+            chunks.append(assemble("\n\n".join(current)))
+
             overlap_buf: List[str] = []
-            overlap_tok_count = 0
             for prev_unit in reversed(current):
-                p_toks = estimate_tokens(prev_unit)
-                if overlap_tok_count + p_toks > overlap_tokens:
+                trial_overlap = [prev_unit, *overlap_buf]
+                trial_with_next = [*trial_overlap, unit]
+                if (
+                    tok_len("\n\n".join(trial_overlap)) > effective_overlap
+                    or tok_len(assemble("\n\n".join(trial_with_next))) > effective_max
+                ):
                     break
-                overlap_buf.insert(0, prev_unit)
-                overlap_tok_count += p_toks
+                overlap_buf = trial_overlap
             current = overlap_buf
-            current_toks = overlap_tok_count
 
         current.append(unit)
-        current_toks += u_toks
 
     if current:
-        chunks.append("\n\n".join(current))
+        chunks.append(assemble("\n\n".join(current)))
     return chunks
 
 
 def chunk_markdown(
     text: str,
     source_file: str,
-    max_tokens: int = TARGET_MAX_TOKENS,
+    max_tokens: int | None = None,
     overlap_tokens: int = OVERLAP_TOKENS,
+    model: SentenceTransformer | None = None,
 ) -> List[Tuple[str, str]]:
     """
-    Split Markdown by headings first, merging tiny adjacent subsections
-    under TARGET_MIN_TOKENS only when they share the same top-level section,
-    and splitting oversized sections by token limit with overlap.
+    Split Markdown by headings first and then split oversized sections using
+    the embedding model's tokenizer so no chunk (including header) is truncated.
     Returns list of (section, chunk_text).
     """
     raw_sections = split_markdown_by_headings(text)
     if not raw_sections:
         return []
 
+    active_model = model or get_embedding_model()
+    effective_max = get_model_max_seq_length(active_model)
+    if max_tokens is not None:
+        effective_max = min(max_tokens, effective_max)
+
     output: List[Tuple[str, str]] = []
     for section, body in raw_sections:
-        # Prefix section breadcrumb to body so embeddings retain heading context
-        prefixed = f"[{source_file} | {section}]\n{body}"
-        for piece in _split_long_block(prefixed, max_tokens=max_tokens, overlap_tokens=overlap_tokens):
+        header = f"[{source_file} | {section}]"
+        for piece in _split_long_block(
+            body,
+            max_tokens=effective_max,
+            overlap_tokens=overlap_tokens,
+            header=header,
+            model=active_model,
+        ):
             output.append((section, piece))
     return output
 
 
 def chunk_csv_text(
     text: str,
-    max_tokens: int = TARGET_MAX_TOKENS,
+    max_tokens: int | None = None,
     overlap_rows: int = 2,
+    model: SentenceTransformer | None = None,
 ) -> List[Tuple[str, str]]:
     """
-    Group CSV text rows into token-bounded chunks, repeating the CSV header in every chunk.
+    Group CSV text rows into chunks bounded by the embedding model's tokenizer
+    (including the repeated CSV header) so no chunk is truncated.
     Returns list of (section_label, chunk_text).
     """
     rows = list(csv.reader(text.splitlines()))
@@ -234,6 +371,15 @@ def chunk_csv_text(
     data_rows = rows[1:]
     if not data_rows:
         return [("Records", f"Columns: {', '.join(header)}")]
+
+    active_model = model or get_embedding_model()
+    tokenizer = active_model.tokenizer
+    effective_max = get_model_max_seq_length(active_model)
+    if max_tokens is not None:
+        effective_max = min(max_tokens, effective_max)
+
+    def tok_len(s: str) -> int:
+        return len(tokenizer.encode(s, add_special_tokens=True))
 
     header_line = "Columns: " + " | ".join(header)
     formatted_rows: List[str] = []
@@ -246,19 +392,31 @@ def chunk_csv_text(
     total = len(formatted_rows)
     while start < total:
         buf: List[str] = [header_line]
-        tok_count = estimate_tokens(header_line)
         end = start
         while end < total:
             row_str = formatted_rows[end]
-            row_toks = estimate_tokens(row_str)
-            if len(buf) > 1 and tok_count + row_toks > max_tokens:
+            candidate = "\n".join([*buf, row_str])
+            if tok_len(candidate) > effective_max:
+                if len(buf) > 1:
+                    break
+                # Single row + header exceeds effective_max: split that row cleanly with header
+                for piece in _split_long_block(
+                    row_str,
+                    max_tokens=effective_max,
+                    overlap_tokens=0,
+                    header=header_line,
+                    model=active_model,
+                ):
+                    chunks.append((f"Rows {end + 1}-{end + 1} of {total}", piece))
+                end += 1
+                buf = []
                 break
             buf.append(row_str)
-            tok_count += row_toks
             end += 1
 
-        section_label = f"Rows {start + 1}-{end} of {total}"
-        chunks.append((section_label, "\n".join(buf)))
+        if buf and len(buf) > 1:
+            section_label = f"Rows {start + 1}-{end} of {total}"
+            chunks.append((section_label, "\n".join(buf)))
         if end >= total:
             break
         start = max(start + 1, end - overlap_rows)
@@ -268,16 +426,18 @@ def chunk_csv_text(
 
 def chunk_csv(
     path: Path,
-    max_tokens: int = TARGET_MAX_TOKENS,
+    max_tokens: int | None = None,
     overlap_rows: int = 2,
+    model: SentenceTransformer | None = None,
 ) -> List[Tuple[str, str]]:
     """
-    Read a CSV file and group rows into token-bounded chunks with repeated headers.
+    Read a CSV file and group rows into tokenizer-bounded chunks with repeated headers.
     """
     return chunk_csv_text(
         path.read_text(encoding="utf-8"),
         max_tokens=max_tokens,
         overlap_rows=overlap_rows,
+        model=model,
     )
 
 
@@ -301,8 +461,9 @@ def _ocr_pdf_page(pdf_doc: pdfium.PdfDocument, page_index: int) -> str:
 def chunk_pdf_bytes(
     content: bytes,
     source_file: str,
-    max_tokens: int = TARGET_MAX_TOKENS,
+    max_tokens: int | None = None,
     overlap_tokens: int = OVERLAP_TOKENS,
+    model: SentenceTransformer | None = None,
 ) -> List[Tuple[str, str]]:
     """
     Extract text page-by-page from PDF bytes (falling back to OCR for scanned or
@@ -322,6 +483,11 @@ def chunk_pdf_bytes(
         raise
     except (PdfReadError, Exception) as exc:
         raise ValueError("Invalid or unreadable PDF file.") from exc
+
+    active_model = model or get_embedding_model()
+    effective_max = get_model_max_seq_length(active_model)
+    if max_tokens is not None:
+        effective_max = min(max_tokens, effective_max)
 
     pdf_doc: Optional[pdfium.PdfDocument] = None
     ocr_pages_used = 0
@@ -353,8 +519,14 @@ def chunk_pdf_bytes(
             if not page_text:
                 continue
             section = f"Page {page_num}"
-            prefixed = f"[{source_file} | {section}]\n{page_text}"
-            for piece in _split_long_block(prefixed, max_tokens=max_tokens, overlap_tokens=overlap_tokens):
+            header = f"[{source_file} | {section}]"
+            for piece in _split_long_block(
+                page_text,
+                max_tokens=effective_max,
+                overlap_tokens=overlap_tokens,
+                header=header,
+                model=active_model,
+            ):
                 output.append((section, piece))
     finally:
         if pdf_doc is not None:
@@ -486,6 +658,7 @@ def _upsert_records(
                     "content_hash": rec.content_hash,
                     "is_upload": rec.is_upload,
                     "uploaded_at": rec.uploaded_at,
+                    "uploaded_by": rec.uploaded_by,
                 },
             )
             for rec, emb in zip(batch, embeddings)
@@ -512,38 +685,57 @@ def validate_upload_filename(raw_filename: str) -> str:
     return cleaned
 
 
+def _scan_upload_for_injection(pieces: List[Tuple[str, str]], raw_text: str = "") -> None:
+    """Reject uploaded documents containing prompt-injection payloads."""
+    combined_chunks = "\n\n".join(chunk_text for _, chunk_text in pieces)
+    candidates = [raw_text, combined_chunks, *(chunk_text for _, chunk_text in pieces)]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        check = inspect_prompt_injection(candidate)
+        if check.blocked:
+            raise UploadInjectionError(
+                "Uploaded file rejected: potential prompt-injection content detected."
+            )
+
+
 def ingest_file_content(
     *,
     filename: str,
     content: bytes,
     department: str,
+    uploaded_by: str = "",
     client: QdrantClient | None = None,
     collection_name: str | None = None,
     batch_size: int = 32,
 ) -> Dict[str, Any]:
-    """Validate, chunk, embed, and upsert an uploaded document into Qdrant with RBAC metadata."""
+    """Validate, scan, chunk, embed, and upsert an uploaded document into Qdrant with RBAC metadata."""
     safe_name = validate_upload_filename(filename)
+    uploader = uploaded_by.strip()
     if not content:
         raise ValueError("Uploaded file is empty.")
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError(f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
 
+    raw_text = ""
     suffix = Path(safe_name).suffix.lower()
     if suffix == ".pdf":
         pieces = chunk_pdf_bytes(content, source_file=safe_name)
     else:
         try:
-            text = content.decode("utf-8")
+            raw_text = content.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Uploaded file must be valid UTF-8 text.") from exc
 
         if suffix == ".csv":
-            pieces = chunk_csv_text(text)
+            pieces = chunk_csv_text(raw_text)
         else:
-            pieces = chunk_markdown(text, source_file=safe_name)
+            pieces = chunk_markdown(raw_text, source_file=safe_name)
 
     if not pieces:
         raise ValueError("Uploaded file contains no indexable content.")
+
+    _scan_upload_for_injection(pieces, raw_text=raw_text)
 
     allowed_roles = get_allowed_roles_for_department(department)
     uploaded_ts = time.time()
@@ -559,6 +751,7 @@ def ingest_file_content(
             content_hash=hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:16],
             is_upload=True,
             uploaded_at=uploaded_ts,
+            uploaded_by=uploader,
         )
         for idx, (section, chunk_text) in enumerate(pieces)
     ]
@@ -572,18 +765,34 @@ def ingest_file_content(
     qclient = client or create_qdrant_client()
     try:
         ensure_collection(qclient, target_collection, vector_size=vector_size)
-        # Remove prior chunks for this uploaded (department, source_file) before upserting
+        upload_match_filter = Filter(
+            must=[
+                FieldCondition(key="department", match=MatchValue(value=department)),
+                FieldCondition(key="source_file", match=MatchValue(value=safe_name)),
+                FieldCondition(key="is_upload", match=MatchValue(value=True)),
+            ]
+        )
+        existing_points, _ = qclient.scroll(
+            collection_name=target_collection,
+            scroll_filter=upload_match_filter,
+            limit=16,
+            with_payload=True,
+            with_vectors=False,
+        )
+        if existing_points:
+            existing_owners = {
+                str((pt.payload or {}).get("uploaded_by", "")).strip().lower()
+                for pt in existing_points
+            }
+            if not uploader or any(owner != uploader.lower() for owner in existing_owners):
+                raise UploadOwnershipError(
+                    f"Cannot overwrite '{safe_name}': file is owned by another user."
+                )
+
+        # Remove prior chunks for this owner's uploaded (department, source_file) before upserting
         qclient.delete(
             collection_name=target_collection,
-            points_selector=FilterSelector(
-                filter=Filter(
-                    must=[
-                        FieldCondition(key="department", match=MatchValue(value=department)),
-                        FieldCondition(key="source_file", match=MatchValue(value=safe_name)),
-                        FieldCondition(key="is_upload", match=MatchValue(value=True)),
-                    ]
-                )
-            ),
+            points_selector=FilterSelector(filter=upload_match_filter),
         )
         _upsert_records(qclient, target_collection, records, model, batch_size=batch_size)
         reset_sparse_index()
@@ -593,6 +802,7 @@ def ingest_file_content(
             "department": department,
             "chunks_indexed": len(records),
             "total_indexed": int(count_res.count),
+            "uploaded_by": uploader,
         }
     finally:
         if owns_client:
@@ -623,6 +833,7 @@ def list_uploaded_documents(
             ]
         )
         counts: Dict[Tuple[str, str], int] = {}
+        owners: Dict[Tuple[str, str], str] = {}
         offset = None
         while True:
             points, next_offset = qclient.scroll(
@@ -637,12 +848,19 @@ def list_uploaded_documents(
                 payload = pt.payload or {}
                 key = (str(payload.get("department", "")), str(payload.get("source_file", "")))
                 counts[key] = counts.get(key, 0) + 1
+                if key not in owners:
+                    owners[key] = str(payload.get("uploaded_by", ""))
             if next_offset is None:
                 break
             offset = next_offset
 
         return [
-            {"department": dept, "filename": fname, "chunks": cnt}
+            {
+                "department": dept,
+                "filename": fname,
+                "chunks": cnt,
+                "uploaded_by": owners.get((dept, fname), ""),
+            }
             for (dept, fname), cnt in sorted(counts.items())
         ]
     finally:
@@ -668,6 +886,9 @@ def run_ingestion(
 
     records = build_chunks_for_directory(resolved_data)
     model = get_embedding_model()
+    max_seq_len = get_model_max_seq_length(model)
+    print(f"Embedding model '{settings.embedding_model}' max_seq_length={max_seq_len}")
+    logger.info("Embedding model '%s' max_seq_length=%d", settings.embedding_model, max_seq_len)
     vector_size = model.get_embedding_dimension() or EMBEDDING_DIM
 
     owns_client = client is None
