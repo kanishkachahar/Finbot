@@ -1,6 +1,6 @@
 # FinBot — Enterprise RBAC-Secured Agentic RAG & Analytics Platform
 
-![CI](https://img.shields.io/github/actions/workflow/status/finbot/finbot/ci.yml?branch=improvements%2Fhardening&label=CI)
+![CI](https://github.com/kanishkachahar/finbot/actions/workflows/ci.yml/badge.svg?branch=main)
 
 FinBot is a security-hardened enterprise Retrieval-Augmented Generation (RAG), structured analytics, and deterministic financial intelligence assistant for **FinSolve Technologies**. Employees ask natural-language questions—from policy lookups and document uploads (with PDF/OCR support) to CSV aggregations, safe AST arithmetic, and Row-Level Security (RLS) KPI queries—and receive grounded answers **strictly from data their verified JWT role is permitted to access**.
 
