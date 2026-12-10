@@ -59,7 +59,6 @@ class Settings(BaseSettings):
     rerank_top_n: int = 20
 
     retrieval_mode: str = "hybrid_rerank"
-    use_reranker: bool = True
     database_url: str = ""
     top_k: int = 5
     use_mmr: bool = True
@@ -81,7 +80,6 @@ class Settings(BaseSettings):
             raise ValueError("MIN_SIMILARITY_SCORE must be between 0.0 and 1.0")
         return value
     max_active_sessions: int = 500
-    enable_llm_injection_guard: bool = False
 
     llm_provider: str = "ollama"
     llm_temperature: float = 0.1
