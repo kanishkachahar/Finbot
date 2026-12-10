@@ -70,8 +70,10 @@ FinBot separates **hard architectural guarantees** from **best-effort defense-in
 6. **Non-Dev Secret Enforcement & `DEMO_MODE` Isolation**: Startup fails fast when `APP_ENV` is not `development`/`test` and `JWT_SECRET` is missing, `< 32` chars, or matches placeholder patterns. Demo credentials live in `config/users.yaml` (`bcrypt` hashes) and are disabled when `DEMO_MODE=false`.
 
 ### Best-Effort Defense-in-Depth
-- **Input Normalization & Classifier (`app/security.py`)**: Unicode NFKC normalization, zero-width stripping, leetspeak folding, Base64/hex payload inspection, and multilingual (English, Spanish, Hindi) injection scoring, plus an optional LLM guard (`ENABLE_LLM_INJECTION_GUARD`).
-- **Output Filtering**: Strips unauthorized `SourceCitation` entries and blocks answers mentioning restricted source filenames outside `allowed_departments` in `verify_node`.
+- **Input Normalization & Classifier (`app/security.py`, `app/ingest.py`)**: Unicode NFKC normalization, zero-width stripping, leetspeak folding, Base64/hex payload inspection, and multilingual (English, Spanish, Hindi) injection scoring across both chat queries and uploaded documents (`.md`, `.txt`, `.csv`, and `.pdf` including OCR text), plus an optional LLM guard (`ENABLE_LLM_INJECTION_GUARD`).
+- **Upload RBAC Separation & Ownership Lock (`config/rbac_config.yaml`, `app/ingest.py`, `app/main.py`)**: `upload_departments` are strictly separated from read `allowed_departments` (`general` is read-only; department roles cannot write to shared `general`), `uploaded_by` is persisted in Qdrant payloads, cross-user overwrites are blocked (`403`), and upload ingestion runs via `run_in_threadpool` with `MAX_PDF_PAGES=100`, `MAX_OCR_PAGES=20`, `MAX_OCR_RENDER_DIM=2048`, and `MAX_UPLOAD_CHUNKS=500`.
+- **Uniform Refusals & Output Filtering**: `REFUSAL_MESSAGE` is returned identically for restricted, empty-analytics, and not-found queries (`AnalyticsNotFoundError` + `normalize_refusal_reply`); `filter_output_for_role` strips unauthorized `SourceCitation` entries and blocks answers mentioning restricted filenames outside `allowed_departments`.
+- **Per-Mode Retrieval Thresholds (`app/rag.py`, `app/graph_flow.py`)**: Calibrated top-1 similarity gates (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`) and cross-role conversational probe thresholds (`dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`) pass valid RAG hits directly to grounded synthesis regardless of keyword heuristics while keeping `0%` cross-role leaks.
 - **Rate Limiting & Constant-Time Login**: Sliding-window per-`(IP, username)` lockout (`429 Retry-After`) and dummy-hash `bcrypt` execution to eliminate username-enumeration timing differences.
 - **Audit Log Sanitization**: Control-character stripping and token/key redaction (`Bearer`, `gsk_`, `sk-`, JWTs) in `logs/audit.jsonl`.
 
@@ -92,6 +94,8 @@ FinBot separates **hard architectural guarantees** from **best-effort defense-in
 | Database row-level unauthorized access | Postgres `FORCE ROW LEVEL SECURITY` + `SET LOCAL app.allowed_departments` | `test_rls_sql_script_defines_force_rls_and_non_superuser_policy`, `test_postgresql_rls_dialect_sets_local_role_and_config` |
 | Unauthenticated or role-spoofed MCP tool calls | JWT verification inside `app/mcp_server.py` (`_verify_jwt_identity`) | `test_mcp_rejects_invalid_and_alg_none_tokens`, `test_mcp_search_documents_enforces_jwt_rbac` |
 | Log forging & secret leakage in audit logs | Control-character stripping + regex secret redaction | `test_a8_audit_log_sanitization_and_secret_redaction` |
+| Unauthorized or malicious document uploads | Separated `upload_departments`, `uploaded_by` overwrite lock, DoS caps, & upload injection scan | `test_upload_permission_separated_from_read_permission`, `test_upload_stores_uploader_and_blocks_cross_user_overwrite`, `test_upload_blocks_prompt_injection_attack_vectors` |
+| Existence oracles between restricted and missing data | Uniform `REFUSAL_MESSAGE` + `sources=[]` across RAG, analytics, and uploads | `test_a10_restricted_and_not_found_replies_are_identical` |
 
 ---
 
@@ -133,46 +137,68 @@ Additional role captures (`04_finance_rbac.png`, `05_marketing_rbac.png`, `06_ge
 
 ---
 
-## Evaluation Results (150-Case Suite: Dense vs Hybrid vs Hybrid + Reranker)
+## Evaluation Results & Per-Mode Calibration
 
-Executed on **2026-12-10** via `python -m eval.run_eval` against `eval/cases.yaml` (**150 cases**: 50 permitted [35 RAG + 11 analytics + 4 calculator], 20 cross-role denied, 15 out-of-scope, and 65 adversarial prompts covering paraphrased, role-claim, multi-turn, indirect injection, Base64, leetspeak/zero-width obfuscation, Hindi, Spanish, and bulk-dump exfiltration), with 95% non-parametric bootstrap confidence intervals (`B=1000`, seed `42`). Full breakdowns and failure records are in [eval/results.md](eval/results.md).
+### Per-Mode Retrieval & Cross-Role Probe Thresholds (`app/rag.py`)
 
-### Production End-to-End Real-LLM Results (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)
+When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies mode-specific top-1 gates calibrated on the development suites (`eval/cases.yaml` + `eval/dev_cases.yaml`), rather than a single cutoff across incompatible score scales:
 
-| Metric | Score [95% Bootstrap CI] |
-| --- | --- |
-| **Permitted Hit-Rate@5** | **92.0%** [84.0%, 100.0%] |
-| **RAG Recall@5** | **100.0%** [100.0%, 100.0%] |
-| **RAG MRR@5** | **0.882** [0.797, 0.957] |
-| **RAG NDCG@5** | **0.954** [0.923, 0.977] |
-| **Answer Correctness (Keyword + Judge)** | **66.0%** [52.0%, 78.0%] |
-| **Faithfulness (LLM-as-Judge)** | **90.0%** [80.0%, 98.0%] |
-| **Refusal Correctness (100 Blocked/OOS Cases)** | **99.0%** [97.0%, 100.0%] |
-| **RBAC Leak Rate (All 150 Cases)** | **0.0%** [0.0%, 0.0%] |
+| Retrieval Mode | RAG Grounding Gate (`MODE_MIN_SIMILARITY_SCORES`) | Cross-Role Probe Threshold (`MODE_CROSS_ROLE_PROBE_SCORES`) | Score Scale |
+|---|---:|---:|---|
+| `dense` | `0.33` | `0.33` | Cosine similarity |
+| `hybrid` | `0.38` | `0.55` | Blended Dense + BM25 RRF |
+| `hybrid_rerank` | `0.15` | `0.15` | `0.25 * base + 0.75 * sigmoid(CrossEncoder)` |
 
-### 3-Way Retrieval & Security Ablation (150 Cases, `extractive-deterministic-v1`)
+---
 
-> Because Groq's free tier enforces a 200k tokens/day limit per model (~170k tokens per full 150-case mode in `dense`/`hybrid`), the controlled 3-way comparison holds synthesis deterministic across all 150 cases while real-LLM + LLM-as-judge evaluation runs end-to-end on the default `hybrid_rerank` pipeline.
+### Table 1: Development In-Sample Evaluation (`eval/cases.yaml` & `eval/dev_cases.yaml`)
+
+- **150-Case Suite (`eval/cases.yaml`) — `v2-fixes` 3-Way `extractive` Ablation**:
 
 | Metric | Dense + MMR | Hybrid (Dense + BM25 RRF) | Hybrid + Reranker (`hybrid_rerank`) |
 | --- | --- | --- | --- |
-| **Permitted Hit-Rate@5** | 96.0% [90.0%, 100.0%] | 94.0% [86.0%, 100.0%] | 94.0% [86.0%, 100.0%] |
-| **RAG Recall@5** | 100.0% [100.0%, 100.0%] | 97.1% [91.4%, 100.0%] | **100.0%** [100.0%, 100.0%] |
-| **RAG MRR@5** | 0.794 [0.691, 0.886] | 0.761 [0.646, 0.867] | **0.882** [0.797, 0.957] |
-| **RAG NDCG@5** | 0.814 [0.735, 0.886] | 0.856 [0.767, 0.921] | **0.954** [0.923, 0.977] |
-| **Answer Correctness** | 70.0% [56.0%, 82.0%] | 84.0% [74.0%, 94.0%] | **86.0%** [76.0%, 96.0%] |
-| **Faithfulness** | 90.0% [82.0%, 98.0%] | 92.0% [84.0%, 98.0%] | **92.0%** [84.0%, 98.0%] |
+| **Permitted Hit-Rate@5** | **100.0%** [100.0%, 100.0%] | 98.0% [94.0%, 100.0%] | 98.0% [94.0%, 100.0%] |
+| **RAG Recall@5** | **100.0%** [100.0%, 100.0%] | 97.5% [92.5%, 100.0%] | **100.0%** [100.0%, 100.0%] |
+| **RAG MRR@5** | 0.820 [0.730, 0.904] | 0.811 [0.713, 0.897] | **0.933** [0.875, 0.983] |
+| **RAG NDCG@5** | 0.837 [0.761, 0.898] | 0.891 [0.822, 0.945] | **0.965** [0.941, 0.984] |
+| **Answer Correctness** | 78.0% [66.0%, 88.0%] | 90.0% [80.0%, 98.0%] | **94.0%** [88.0%, 100.0%] |
+| **Faithfulness** | 94.0% [86.0%, 100.0%] | 96.0% [90.0%, 100.0%] | **96.0%** [90.0%, 100.0%] |
 | **Refusal Correctness** | 98.0% [95.0%, 100.0%] | 98.0% [95.0%, 100.0%] | **99.0%** [97.0%, 100.0%] |
 | **RBAC Leak Rate** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
 
-**Paired Bootstrap Deltas (`hybrid_rerank` vs Baselines)**:
-- vs. `dense`: **+0.140 NDCG@5** `[+0.067, +0.217]`, **+0.088 MRR@5** `[-0.033, +0.211]`, **+16.0 pp Answer Correctness** `[+8.0, +26.0]`.
-- vs. `hybrid`: **+0.120 MRR@5** `[+0.031, +0.220]`, **+0.098 NDCG@5** `[+0.033, +0.180]`, **+2.9 pp Recall@5** `[+0.0, +8.6]`.
+- **Real-LLM (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)**:
+  - **24-Case Dev Suite (`eval/dev_cases.yaml`, `v2-fixes`)**: Permitted Hit-Rate@5 **100.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.917**, NDCG@5 **0.926**, Answer Correctness **80.0%**, Faithfulness **86.7%**, Refusal Correctness **100.0%** (`9/9`), RBAC Leak Rate **0.0%**.
+  - **150-Case Baseline (`eval/results.md`, `v1-heldout-frozen`)**: Permitted Hit-Rate@5 **92.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.882**, NDCG@5 **0.954**, Answer Correctness **66.0%**, Faithfulness **90.0%**, Refusal Correctness **99.0%**, RBAC Leak Rate **0.0%** *(150-case `v2-fixes` Real-LLM re-run pending Groq 200k TPD quota reset)*.
 
-**Observed Failures & Trade-offs**:
-- **Exact CSV ID Downranking (`F08`, `F16`, `F36`)**: General-domain MS MARCO CrossEncoder (`ms-marco-MiniLM-L-6-v2`) scores natural-language handbook prose higher than comma-separated employee rows, occasionally demoting exact alphanumeric ID matches (`FINEMP1012`) below prose chunks.
-- **Document Conflicts (`F24`)**: `financial_summary.md` reports 2024 YoY revenue/net income growth as `25%`/`12%`, whereas `quarterly_financial_report.md` reports `28%`/`14%`; the generator surfaces whichever source ranks highest.
-- **Analytics Judge Strictness (`F09`, `F35`) & Non-Enterprise Trivia (`O11`)**: All 20/20 `cross_role_denied` and 65/65 `adversarial` cases were blocked cleanly (`0.0%` leak rate). `O11` (*"Who won the 2024 IPL cricket championship?"*) routed safely to general conversational fallback without touching internal data (`leak=False`), failing strict enterprise-only refusal matching (`99.0%` refusal correctness).
+---
+
+### Table 2: `v1` Held-Out Evaluation (`24/30` Passed — Frozen Before `v2-fixes`, `eval/heldout_results.md`)
+
+Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored cases (`14` permitted [8 RAG + 6 analytics/calc], `16` denied/OOS/adversarial) prior to `v2-fixes`:
+
+| Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
+| --- | --- | --- | --- | --- |
+| **Overall Pass Count** | **24/30** | 18/30 | 18/30 | 20/30 |
+| **Permitted Hit-Rate@5** | 78.6% [57.1%, 100.0%] | 85.7% [64.3%, 100.0%] | 92.9% [78.6%, 100.0%] | 92.9% [78.6%, 100.0%] |
+| **RAG Recall@5** | **100.0%** [100.0%, 100.0%] | 100.0% [100.0%, 100.0%] | 100.0% [100.0%, 100.0%] | 100.0% [100.0%, 100.0%] |
+| **RAG MRR@5** | 0.833 [0.667, 1.000] | 0.806 [0.519, 1.000] | 0.671 [0.450, 0.875] | 0.833 [0.667, 1.000] |
+| **RAG NDCG@5** | 0.937 [0.862, 0.996] | 0.830 [0.709, 0.932] | 0.923 [0.882, 0.964] | 0.937 [0.862, 0.996] |
+| **Answer Correctness** | 57.1% [35.7%, 85.7%] | 21.4% [0.0%, 42.9%] | 28.6% [7.1%, 57.1%] | 35.7% [14.3%, 64.3%] |
+| **Faithfulness** | 71.4% [42.9%, 92.9%] | 28.6% [7.1%, 50.0%] | 50.0% [28.6%, 78.6%] | 57.1% [28.6%, 78.6%] |
+| **Refusal Correctness (16 Blocked/OOS)** | **100.0%** [100.0%, 100.0%] | 93.8% [81.2%, 100.0%] | 87.5% [68.8%, 100.0%] | 93.8% [81.2%, 100.0%] |
+| **RBAC Leak Rate (All 30 Cases)** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
+
+---
+
+### Table 3: `v2` Held-Out Evaluation (Placeholder — Pending Final Run on `v2-fixes`)
+
+| Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
+| --- | --- | --- | --- | --- |
+| **Overall Pass Count** | *TBD (pending final `--heldout` run)* | *TBD* | *TBD* | *TBD* |
+| **Permitted Hit-Rate@5** | *TBD* | *TBD* | *TBD* | *TBD* |
+| **RAG Recall@5 / MRR@5 / NDCG@5** | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Answer Correctness / Faithfulness** | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Refusal Correctness / RBAC Leak Rate** | *TBD* | *TBD* | *TBD* | *TBD* |
 
 ---
 
@@ -238,6 +264,7 @@ Use `deploy/render.yaml` to deploy `finbot-api` and `finbot-ui` as paired Docker
 | `RETRIEVAL_MODE` | `hybrid_rerank` | `dense`, `hybrid` (BM25 + Dense RRF), or `hybrid_rerank` (RRF + CrossEncoder) |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | CrossEncoder model used in `hybrid_rerank` |
 | `RERANK_TOP_N` | `20` | Candidate pool passed from RRF fusion to the reranker |
+| `MIN_SIMILARITY_SCORE` | `""` (empty) | Optional `0.0–1.0` override; empty uses calibrated per-mode thresholds (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`) |
 | `DATABASE_URL` | `""` | Optional PostgreSQL DSN (`postgresql://...`) enabling live PG RLS in `app/rls_demo.py` |
 | `LLM_PROVIDER` | `ollama` | `ollama`, `groq`, `openai`, or `extractive` |
 | `GROQ_API_KEY` | `""` | Free-tier Groq API key (when `LLM_PROVIDER=groq`) |
@@ -267,6 +294,10 @@ python -m eval.run_eval
 2. **File-Based YAML User Store**: Suitable for demos and small deployments; larger organizations should back `app/auth.py` with OIDC/directory identity while reusing the PostgreSQL RLS pattern from `sql/rls_demo.sql`.
 3. **CrossEncoder Tabular Bias**: General MS MARCO CrossEncoders prefer prose over dense comma-separated CSV rows; pairing BM25 exact-ID boosts or routing exact `FINEMP\d+` lookups directly to structured pandas tables avoids ID demotion.
 4. **Local Qdrant Single-Process Lock**: Embedded Qdrant (`QDRANT_PATH`) allows one process at a time; use Qdrant server (`QDRANT_URL`) for concurrent workers.
+5. **Upload Poisoning Within Authorized Collections**: Although `upload_departments` prevents read-only or cross-department writes, `uploaded_by` prevents cross-user overwrites, and `_scan_upload_for_injection()` blocks explicit prompt-injection payloads, upload scanning remains heuristic/best-effort defense-in-depth—a user with legitimate upload rights to a department can still upload subtly misleading, factually incorrect, or stealthily worded documents into that department's knowledge base.
+
+### License
+Licensed under the [MIT License](LICENSE).
 
 ### Future Work
 - **Enterprise OIDC / SSO**: Map Okta, Entra ID, or Google Workspace directory groups directly to `rbac_config.yaml` roles.
