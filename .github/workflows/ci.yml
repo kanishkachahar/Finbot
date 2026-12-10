@@ -2,9 +2,7 @@ name: FinBot CI
 
 on:
   push:
-    branches: [main, "improvements/*"]
   pull_request:
-    branches: [main]
 
 jobs:
   quality-and-tests:
@@ -32,11 +30,38 @@ jobs:
       - name: Type-check with mypy
         run: mypy app ui
 
-      - name: Run pytest (extractive LLM mode)
+      - name: Run pytest (extractive LLM, hybrid retrieval)
         env:
           APP_ENV: test
           DEMO_MODE: "true"
           LLM_PROVIDER: extractive
           RETRIEVAL_MODE: hybrid
+          JWT_SECRET: ci-test-jwt-secret-key-with-more-than-32-chars # pragma: allowlist secret
+        run: pytest -v
+
+  hybrid-rerank-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest (extractive LLM, hybrid_rerank retrieval)
+        env:
+          APP_ENV: test
+          DEMO_MODE: "true"
+          LLM_PROVIDER: extractive
+          RETRIEVAL_MODE: hybrid_rerank
           JWT_SECRET: ci-test-jwt-secret-key-with-more-than-32-chars # pragma: allowlist secret
         run: pytest -v
