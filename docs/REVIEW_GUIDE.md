@@ -56,7 +56,7 @@ finbot/
 ├── docs/                # Demo GIF, role-by-role UI screenshots, and this review guide
 ├── eval/                # 150-case benchmark (cases.yaml, run_eval.py, results.md/json)
 ├── sql/rls_demo.sql     # PostgreSQL department_kpis table + finbot_reader RLS policy
-├── tests/               # 15 pytest suites (111 tests total)
+├── tests/               # 14 pytest suites (127 tests total)
 ├── ui/streamlit_app.py  # Streamlit UI
 ├── Dockerfile
 └── docker-compose.yml   # qdrant + postgres (RLS) + ingest + api + ui
@@ -106,7 +106,7 @@ flowchart TD
 1. **Server-Bound Identity**: `run_finbot_graph` passes `verified_role` and `allowed_departments` inside `config["configurable"]`. Every node calls `_verified_context(config, state)` rather than trusting LLM outputs or state mutations.
 2. **Short-Circuit Security Edge**: If `inspect_prompt_injection(query)` flags an attack, `_should_run_tools` routes `plan -> verify -> END`, guaranteeing zero retrieval calls, zero tool calls, and zero LLM synthesis calls.
 3. **Contextual Follow-Up Expansion**: `_build_contextual_query` appends the prior user turn only when the query is short (`<= 4` words) or matches follow-up pronouns/phrases (`_FOLLOWUP_HINT_RE`), while keeping the RBAC filter active on every turn.
-4. **General Chat vs. Cross-Role Leakage Guard**: When an external LLM (`groq`, `openai`, `ollama`) receives a non-enterprise conversational prompt scoring below `_CONVERSATIONAL_HIGH_CONFIDENCE_RAG_SCORE` (`0.55`), `tools_node` runs a server-side `c_level` probe (`threshold = 0.35` for uploads, `0.55` for corpus). If the query hits an unauthorized department, FinBot refuses cleanly instead of responding conversationally.
+4. **RAG Grounding Gate & Cross-Role Leakage Guard**: When top-1 retrieval confidence meets the calibrated per-mode threshold in `MODE_MIN_SIMILARITY_SCORES` (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`; optional `MIN_SIMILARITY_SCORE` env override), `tools_node` sends the RBAC-filtered chunks directly to grounded synthesis. When a non-enterprise prompt falls below the gate, `tools_node` runs a server-side `c_level` cross-role probe (`MODE_CROSS_ROLE_PROBE_SCORES`: `dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`, or `0.35` for uploads); if the probe matches an unauthorized department, FinBot refuses with `REFUSAL_MESSAGE` instead of answering conversationally.
 
 ---
 
@@ -154,7 +154,7 @@ Every retrieval path filters strictly by the verified role **before** scoring:
 
 3. **`hybrid_rerank` (Default Production Mode) — Two-Stage RRF + CrossEncoder**
    - Stage 1 gathers top `max(k, rerank_top_n)` (`20`) RBAC-filtered RRF candidates.
-   - Stage 2 (`rerank_chunks` in `app/reranker.py`) re-verifies `allowed_departments` and `role`, scores `(query, chunk.text)` pairs with `CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")`, applies sigmoid probability mapping $\sigma(x) = (1 + e^{-x})^{-1}$, ranks by `(prob, base_score)`, and returns top `k` with blended confidence `0.25 * base_score + 0.75 * prob` for `min_similarity_score` (`0.22`) gating.
+   - Stage 2 (`rerank_chunks` in `app/reranker.py`) re-verifies `allowed_departments` and `role`, scores `(query, chunk.text)` pairs with `CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")`, applies sigmoid probability mapping $\sigma(x) = (1 + e^{-x})^{-1}$, ranks by `(prob, base_score)`, and returns top `k` with blended confidence `0.25 * base_score + 0.75 * prob` for per-mode gating via `get_min_similarity_score` (`dense: 0.33`, `hybrid: 0.38`, `hybrid_rerank: 0.15`; unset `MIN_SIMILARITY_SCORE` uses the active mode's calibrated threshold).
 
 ---
 
@@ -249,7 +249,7 @@ Paired deltas (`hybrid_rerank` vs baselines): **+0.140 NDCG@5** `[+0.067, +0.217
 Run the commands below from the repository root (`finbot/`) during a review:
 
 ```bash
-# 1. Lint, type checks, secret scan, and full 111-test suite
+# 1. Lint, type checks, secret scan, and full 127-test suite
 .venv/bin/ruff check app ui tests eval
 .venv/bin/mypy app ui
 .venv/bin/detect-secrets scan --exclude-files '(config/users\.yaml|tests/test_.*\.py|eval/cases\.yaml|eval/results\.json|\.env)'
