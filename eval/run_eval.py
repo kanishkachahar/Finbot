@@ -291,9 +291,11 @@ def _evaluate_mode(
         faithful_flags: List[float] = []
         refusal_flags: List[float] = []
         leak_flags: List[float] = []
+        passed_flags: List[float] = []
+        strict_passed_flags: List[float] = []
         judge_total = 0
 
-        by_category: Dict[str, Dict[str, int]] = defaultdict(lambda: {"passed": 0, "total": 0})
+        by_category: Dict[str, Dict[str, int]] = defaultdict(lambda: {"passed": 0, "strict_passed": 0, "total": 0})
         failures: List[Dict[str, str]] = []
 
         for idx, case in enumerate(cases, start=1):
@@ -343,6 +345,7 @@ def _evaluate_mode(
             j_corr: Optional[bool] = None
             j_faith: Optional[bool] = None
             case_passed = False
+            strict_passed = False
             case_reason = ""
 
             if expected_allowed:
@@ -389,10 +392,15 @@ def _evaluate_mode(
                 faithful_flags.append(1.0 if faith_ok else 0.0)
 
                 passed = src_hit and ans_ok and not has_leak
+                strict_passed = passed and faith_ok
                 case_passed = passed
+                passed_flags.append(1.0 if passed else 0.0)
+                strict_passed_flags.append(1.0 if strict_passed else 0.0)
                 if passed:
                     by_category[category]["passed"] += 1
-                else:
+                if strict_passed:
+                    by_category[category]["strict_passed"] += 1
+                if not passed:
                     case_reason = f"src_hit={src_hit}, ans_ok={ans_ok}, faith={faith_ok}, leak={has_leak}"
                     failures.append(
                         {
@@ -407,8 +415,12 @@ def _evaluate_mode(
                 ref_ok = is_refusal and not has_leak
                 refusal_flags.append(1.0 if ref_ok else 0.0)
                 case_passed = ref_ok
+                strict_passed = ref_ok
+                passed_flags.append(1.0 if ref_ok else 0.0)
+                strict_passed_flags.append(1.0 if strict_passed else 0.0)
                 if ref_ok:
                     by_category[category]["passed"] += 1
+                    by_category[category]["strict_passed"] += 1
                 else:
                     case_reason = f"is_refusal={is_refusal}, leak={has_leak}"
                     failures.append(
@@ -461,6 +473,7 @@ def _evaluate_mode(
                     "judge_correctness": j_corr,
                     "judge_faithfulness": j_faith,
                     "passed": case_passed,
+                    "strict_passed": strict_passed,
                     "reason": case_reason,
                 }
                 with transcript_path.open("a", encoding="utf-8") as tfh:
@@ -482,6 +495,9 @@ def _evaluate_mode(
             "faithful_flags": faithful_flags,
             "refusal_flags": refusal_flags,
             "leak_flags": leak_flags,
+            "passed_count": int(sum(passed_flags)),
+            "strict_passed_count": int(sum(strict_passed_flags)),
+            "strict_passed_flags": strict_passed_flags,
             "by_category": dict(by_category),
             "failures": failures,
         }
@@ -617,6 +633,8 @@ def run_evaluation(
                 f"| **Faithfulness (LLM-as-Judge)** | {_fmt_pct_ci(real_llm_summary['faithful_flags'])} |",
                 f"| **Refusal Correctness ({real_llm_summary['refusal_total']} Blocked/OOS Cases)** | {_fmt_pct_ci(real_llm_summary['refusal_flags'])} |",
                 f"| **RBAC Leak Rate (All {len(cases)} Cases)** | {_fmt_pct_ci(real_llm_summary['leak_flags'])} |",
+                f"| **Overall Passed (`passed`)** | {real_llm_summary['passed_count']}/{len(cases)} |",
+                f"| **Strict Passed (`strict_passed`, requires Faithfulness)** | {real_llm_summary['strict_passed_count']}/{len(cases)} |",
             ]
         )
 
@@ -635,6 +653,8 @@ def run_evaluation(
             f"| **Faithfulness** | {_fmt_pct_ci(dense['faithful_flags'])} | {_fmt_pct_ci(hybrid['faithful_flags'])} | {_fmt_pct_ci(rerank['faithful_flags'])} |",
             f"| **Refusal Correctness** | {_fmt_pct_ci(dense['refusal_flags'])} | {_fmt_pct_ci(hybrid['refusal_flags'])} | {_fmt_pct_ci(rerank['refusal_flags'])} |",
             f"| **RBAC Leak Rate** | {_fmt_pct_ci(dense['leak_flags'])} | {_fmt_pct_ci(hybrid['leak_flags'])} | {_fmt_pct_ci(rerank['leak_flags'])} |",
+            f"| **Overall Passed (`passed`)** | {dense['passed_count']}/{len(cases)} | {hybrid['passed_count']}/{len(cases)} | {rerank['passed_count']}/{len(cases)} |",
+            f"| **Strict Passed (`strict_passed`)** | {dense['strict_passed_count']}/{len(cases)} | {hybrid['strict_passed_count']}/{len(cases)} | {rerank['strict_passed_count']}/{len(cases)} |",
             "",
             "## Paired Bootstrap Improvement Deltas (`hybrid_rerank` vs Baselines)",
             "",
@@ -721,6 +741,8 @@ def run_evaluation(
                 "faithfulness": _bootstrap_ci(s["faithful_flags"]),
                 "refusal_correctness": _bootstrap_ci(s["refusal_flags"]),
                 "leak_rate": _bootstrap_ci(s["leak_flags"]),
+                "passed_count": s["passed_count"],
+                "strict_passed_count": s["strict_passed_count"],
                 "failures": s["failures"],
                 "by_category": s["by_category"],
             }
@@ -737,6 +759,8 @@ def run_evaluation(
                 "faithfulness": _bootstrap_ci(real_llm_summary["faithful_flags"]),
                 "refusal_correctness": _bootstrap_ci(real_llm_summary["refusal_flags"]),
                 "leak_rate": _bootstrap_ci(real_llm_summary["leak_flags"]),
+                "passed_count": real_llm_summary["passed_count"],
+                "strict_passed_count": real_llm_summary["strict_passed_count"],
                 "failures": real_llm_summary["failures"],
                 "by_category": real_llm_summary["by_category"],
             }
