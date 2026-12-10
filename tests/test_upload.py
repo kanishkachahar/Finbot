@@ -804,5 +804,28 @@ def test_data_files_never_flagged_by_normal_or_ocr_scan() -> None:
             assert not result.blocked, f"False positive on {path.name}: {result.reasons}"
 
 
+def test_upload_5mb_single_line_rejects_under_2s(api_client: TestClient) -> None:
+    import time
+
+    tony_tok = login_token(api_client, "Tony", "password123")
+    headers = {"Authorization": f"Bearer {tony_tok}"}
+
+    for fname, payload in [
+        ("huge_words.txt", (b"word " * (1024 * 1024))[: MAX_UPLOAD_BYTES]),
+        ("huge_dense.txt", b"a" * MAX_UPLOAD_BYTES),
+    ]:
+        start = time.perf_counter()
+        resp = api_client.post(
+            "/documents/upload",
+            headers=headers,
+            files={"file": (fname, payload, "text/plain")},
+            data={"department": "engineering"},
+        )
+        elapsed = time.perf_counter() - start
+        assert resp.status_code == 400, f"Expected 400 for {fname}, got {resp.status_code}: {resp.text}"
+        assert "chunks" in resp.json()["detail"].lower()
+        assert elapsed < 2.0, f"{fname} took too long to reject: {elapsed:.2f}s"
+
+
 
 

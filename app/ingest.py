@@ -191,28 +191,44 @@ def _split_oversized_unit(
     header: str,
     max_tokens: int,
     tok_len: Any,
+    *,
+    max_chunks: int | None = None,
 ) -> List[str]:
     """Split an oversized unit by sentences, words, or characters so each piece + header <= max_tokens."""
     def assemble(span: str) -> str:
         return f"{header}\n{span}".strip() if header else span.strip()
 
-    if tok_len(assemble(unit)) <= max_tokens:
+    # Fast character guard: skip expensive full-string tokenization on huge blocks before splitting
+    if len(unit) <= max_tokens * 16 and tok_len(assemble(unit)) <= max_tokens:
         return [unit]
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", unit) if s.strip()]
     if len(sentences) > 1:
         pieces: List[str] = []
         for sent in sentences:
-            if tok_len(assemble(sent)) <= max_tokens:
+            if len(sent) <= max_tokens * 16 and tok_len(assemble(sent)) <= max_tokens:
                 pieces.append(sent)
             else:
-                pieces.extend(_split_oversized_unit(sent, header, max_tokens, tok_len))
+                remaining_budget = (max_chunks - len(pieces)) if max_chunks is not None else None
+                pieces.extend(
+                    _split_oversized_unit(
+                        sent,
+                        header,
+                        max_tokens,
+                        tok_len,
+                        max_chunks=remaining_budget,
+                    )
+                )
+            if max_chunks is not None and len(pieces) > max_chunks:
+                return pieces[: max_chunks + 1]
         return pieces
 
     words = unit.split()
     pieces = []
     idx = 0
     while idx < len(words):
+        if max_chunks is not None and len(pieces) > max_chunks:
+            return pieces[: max_chunks + 1]
         end = _fit_prefix_words(words, idx, header, max_tokens, tok_len)
         if end > idx:
             pieces.append(" ".join(words[idx:end]))
@@ -223,6 +239,8 @@ def _split_oversized_unit(
         word = words[idx]
         c_idx = 0
         while c_idx < len(word):
+            if max_chunks is not None and len(pieces) > max_chunks:
+                return pieces[: max_chunks + 1]
             lo, hi = c_idx + 1, len(word)
             c_best = c_idx
             while lo <= hi:
@@ -248,10 +266,12 @@ def _split_long_block(
     *,
     header: str = "",
     model: SentenceTransformer | None = None,
+    max_chunks: int | None = None,
 ) -> List[str]:
     """
     Split a text block into chunks measured by the embedding model's tokenizer
     so every emitted chunk (including its header and special tokens) fits within max_tokens.
+    Stops early if `max_chunks` is exceeded.
     """
     active_model = model or get_embedding_model()
     tokenizer = active_model.tokenizer
@@ -274,21 +294,34 @@ def _split_long_block(
             return cleaned
         return f"{active_header}\n{cleaned}" if cleaned else active_header
 
-    if tok_len(assemble(text)) <= effective_max:
+    if len(text) <= effective_max * 16 and tok_len(assemble(text)) <= effective_max:
         return [assemble(text)]
 
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     units: List[str] = []
     for para in paragraphs:
-        if tok_len(assemble(para)) <= effective_max:
+        if len(para) <= effective_max * 16 and tok_len(assemble(para)) <= effective_max:
             units.append(para)
         else:
             sub_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
             for ln in sub_lines:
-                if tok_len(assemble(ln)) <= effective_max:
+                if len(ln) <= effective_max * 16 and tok_len(assemble(ln)) <= effective_max:
                     units.append(ln)
                 else:
-                    units.extend(_split_oversized_unit(ln, active_header, effective_max, tok_len))
+                    remaining_budget = (max_chunks - len(units)) if max_chunks is not None else None
+                    units.extend(
+                        _split_oversized_unit(
+                            ln,
+                            active_header,
+                            effective_max,
+                            tok_len,
+                            max_chunks=remaining_budget,
+                        )
+                    )
+                if max_chunks is not None and len(units) > max_chunks * 3:
+                    break
+        if max_chunks is not None and len(units) > max_chunks * 3:
+            break
 
     header_toks = tok_len(active_header) if active_header else int(tokenizer.num_special_tokens_to_add(pair=False))
     effective_overlap = min(max(0, overlap_tokens), max(0, (effective_max - header_toks) // 3))
@@ -300,6 +333,8 @@ def _split_long_block(
         candidate = "\n\n".join([*current, unit]) if current else unit
         if current and tok_len(assemble(candidate)) > effective_max:
             chunks.append(assemble("\n\n".join(current)))
+            if max_chunks is not None and len(chunks) > max_chunks:
+                return chunks
 
             overlap_buf: List[str] = []
             for prev_unit in reversed(current):
@@ -326,6 +361,7 @@ def chunk_markdown(
     max_tokens: int | None = None,
     overlap_tokens: int = OVERLAP_TOKENS,
     model: SentenceTransformer | None = None,
+    max_chunks: int | None = None,
 ) -> List[Tuple[str, str]]:
     """
     Split Markdown by headings first and then split oversized sections using
@@ -344,14 +380,20 @@ def chunk_markdown(
     output: List[Tuple[str, str]] = []
     for section, body in raw_sections:
         header = f"[{source_file} | {section}]"
+        remaining_budget = (max_chunks - len(output)) if max_chunks is not None else None
         for piece in _split_long_block(
             body,
             max_tokens=effective_max,
             overlap_tokens=overlap_tokens,
             header=header,
             model=active_model,
+            max_chunks=remaining_budget,
         ):
             output.append((section, piece))
+            if max_chunks is not None and len(output) > max_chunks:
+                raise ValueError(
+                    f"Uploaded file produces more than {max_chunks} chunks, exceeding maximum allowed ({max_chunks})."
+                )
     return output
 
 
@@ -360,6 +402,7 @@ def chunk_csv_text(
     max_tokens: int | None = None,
     overlap_rows: int = 2,
     model: SentenceTransformer | None = None,
+    max_chunks: int | None = None,
 ) -> List[Tuple[str, str]]:
     """
     Group CSV text rows into chunks bounded by the embedding model's tokenizer
@@ -411,6 +454,10 @@ def chunk_csv_text(
                     model=active_model,
                 ):
                     chunks.append((f"Rows {end + 1}-{end + 1} of {total}", piece))
+                    if max_chunks is not None and len(chunks) > max_chunks:
+                        raise ValueError(
+                            f"Uploaded file produces more than {max_chunks} chunks, exceeding maximum allowed ({max_chunks})."
+                        )
                 end += 1
                 buf = []
                 break
@@ -420,6 +467,10 @@ def chunk_csv_text(
         if buf and len(buf) > 1:
             section_label = f"Rows {start + 1}-{end} of {total}"
             chunks.append((section_label, "\n".join(buf)))
+            if max_chunks is not None and len(chunks) > max_chunks:
+                raise ValueError(
+                    f"Uploaded file produces more than {max_chunks} chunks, exceeding maximum allowed ({max_chunks})."
+                )
         if end >= total:
             break
         start = max(start + 1, end - overlap_rows)
@@ -475,6 +526,7 @@ def _extract_pdf_chunks_with_ocr_texts(
     max_tokens: int | None = None,
     overlap_tokens: int = OVERLAP_TOKENS,
     model: SentenceTransformer | None = None,
+    max_chunks: int | None = None,
 ) -> Tuple[List[Tuple[str, str]], List[str]]:
     """
     Extract PDF chunks and also return OCR-derived page texts for OCR-aware scanning.
@@ -540,14 +592,20 @@ def _extract_pdf_chunks_with_ocr_texts(
                 ocr_texts.append(page_text)
             section = f"Page {page_num}"
             header = f"[{source_file} | {section}]"
+            remaining_budget = (max_chunks - len(output)) if max_chunks is not None else None
             for piece in _split_long_block(
                 page_text,
                 max_tokens=effective_max,
                 overlap_tokens=overlap_tokens,
                 header=header,
                 model=active_model,
+                max_chunks=remaining_budget,
             ):
                 output.append((section, piece))
+                if max_chunks is not None and len(output) > max_chunks:
+                    raise ValueError(
+                        f"Uploaded file produces more than {max_chunks} chunks, exceeding maximum allowed ({max_chunks})."
+                    )
     finally:
         if pdf_doc is not None:
             pdf_doc.close()
@@ -776,17 +834,29 @@ def ingest_file_content(
     ocr_texts: List[str] = []
     suffix = Path(safe_name).suffix.lower()
     if suffix == ".pdf":
-        pieces, ocr_texts = _extract_pdf_chunks_with_ocr_texts(content, source_file=safe_name)
+        pieces, ocr_texts = _extract_pdf_chunks_with_ocr_texts(
+            content,
+            source_file=safe_name,
+            max_chunks=MAX_UPLOAD_CHUNKS,
+        )
     else:
         try:
             raw_text = content.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("Uploaded file must be valid UTF-8 text.") from exc
 
+        # Pre-tokenization bound check: fail fast before running the HuggingFace tokenizer on huge payloads
+        model_max_seq = get_model_max_seq_length()
+        estimated_min_tokens = max(len(raw_text.split()), len(raw_text) // 32)
+        if estimated_min_tokens > MAX_UPLOAD_CHUNKS * model_max_seq:
+            raise ValueError(
+                f"Uploaded file estimated size exceeds maximum allowed chunks ({MAX_UPLOAD_CHUNKS})."
+            )
+
         if suffix == ".csv":
-            pieces = chunk_csv_text(raw_text)
+            pieces = chunk_csv_text(raw_text, max_chunks=MAX_UPLOAD_CHUNKS)
         else:
-            pieces = chunk_markdown(raw_text, source_file=safe_name)
+            pieces = chunk_markdown(raw_text, source_file=safe_name, max_chunks=MAX_UPLOAD_CHUNKS)
 
     if not pieces:
         raise ValueError("Uploaded file contains no indexable content.")
