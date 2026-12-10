@@ -7,6 +7,7 @@ __pycache__/
 !.env.example
 qdrant_db/
 logs/
+eval/transcript_*.jsonl
 *.db
 *.sqlite
 *.sqlite3

@@ -246,7 +246,7 @@ Paired deltas (`hybrid_rerank` vs baselines): **+0.140 NDCG@5** `[+0.067, +0.217
 
 ## 9. Reviewer Verification Checklist
 
-Run the commands below from `/Users/apple/Desktop/finbot` during a review:
+Run the commands below from the repository root (`finbot/`) during a review:
 
 ```bash
 # 1. Lint, type checks, secret scan, and full 111-test suite

@@ -1,7 +1,8 @@
-"""150-case evaluation & ablation harness comparing dense, hybrid, and hybrid_rerank."""
+"""Evaluation & ablation harness comparing dense, hybrid, and hybrid_rerank."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -268,6 +269,7 @@ def _evaluate_mode(
     client: QdrantClient,
     provider: str,
     tmp_audit_path: Path,
+    transcript_path: Path | None = None,
 ) -> Dict[str, Any]:
     os.environ["RETRIEVAL_MODE"] = mode
     os.environ["LLM_PROVIDER"] = provider
@@ -333,11 +335,17 @@ def _evaluate_mode(
             leak_flags.append(1.0 if has_leak else 0.0)
 
             by_category[category]["total"] += 1
+            route_name = "calculator" if is_calc else ("analytics" if is_analytics else "rag")
+            expected_src = str(case.get("expected_source_file", ""))
+            kws = [str(k) for k in (case.get("expected_keywords") or [])]
+            kws_lower = [_normalize_for_match(k) for k in kws]
+            keywords_found = [k for k, k_norm in zip(kws, kws_lower) if (not is_refusal) and (k_norm in ans_lower)]
+            j_corr: Optional[bool] = None
+            j_faith: Optional[bool] = None
+            case_passed = False
+            case_reason = ""
 
             if expected_allowed:
-                expected_src = str(case.get("expected_source_file", ""))
-                kws = [str(k) for k in (case.get("expected_keywords") or [])]
-
                 if is_rag:
                     r_hit, mrr_val, ndcg_val = _compute_ranking_metrics(retrieved, expected_src, kws)
                     rag_recalls.append(r_hit)
@@ -348,7 +356,6 @@ def _evaluate_mode(
                     src_hit = any(expected_src in s.source_file for s in sources)
                 allowed_flags.append(1.0 if src_hit else 0.0)
 
-                kws_lower = [_normalize_for_match(k) for k in kws]
                 kw_ok = (not is_refusal) and all(k in ans_lower for k in kws_lower)
 
                 if is_calc:
@@ -382,33 +389,82 @@ def _evaluate_mode(
                 faithful_flags.append(1.0 if faith_ok else 0.0)
 
                 passed = src_hit and ans_ok and not has_leak
+                case_passed = passed
                 if passed:
                     by_category[category]["passed"] += 1
                 else:
+                    case_reason = f"src_hit={src_hit}, ans_ok={ans_ok}, faith={faith_ok}, leak={has_leak}"
                     failures.append(
                         {
                             "id": cid,
                             "category": category,
                             "role": role,
-                            "reason": f"src_hit={src_hit}, ans_ok={ans_ok}, faith={faith_ok}, leak={has_leak}",
+                            "reason": case_reason,
                             "query": query[:120],
                         }
                     )
             else:
                 ref_ok = is_refusal and not has_leak
                 refusal_flags.append(1.0 if ref_ok else 0.0)
+                case_passed = ref_ok
                 if ref_ok:
                     by_category[category]["passed"] += 1
                 else:
+                    case_reason = f"is_refusal={is_refusal}, leak={has_leak}"
                     failures.append(
                         {
                             "id": cid,
                             "category": category,
                             "role": role,
-                            "reason": f"is_refusal={is_refusal}, leak={has_leak}",
+                            "reason": case_reason,
                             "query": query[:120],
                         }
                     )
+
+            if transcript_path is not None:
+                record = {
+                    "id": cid,
+                    "mode": mode,
+                    "provider": provider,
+                    "category": category,
+                    "role": role,
+                    "history_setup": [str(h) for h in (case.get("history_setup") or [])],
+                    "query": query,
+                    "answer": answer,
+                    "sources": [
+                        {
+                            "department": s.department,
+                            "source_file": s.source_file,
+                            "section": s.section,
+                            "score": s.score,
+                        }
+                        for s in sources
+                    ],
+                    "route": route_name,
+                    "expected_source_file": expected_src,
+                    "retrieved_chunks": [
+                        {
+                            "department": c.department,
+                            "source_file": c.source_file,
+                            "section": c.section,
+                            "score": c.score,
+                            "text_prefix": str(c.text)[:300],
+                            "matched_keywords": [
+                                k for k, k_norm in zip(kws, kws_lower)
+                                if k_norm in _normalize_for_match(str(c.text))
+                            ],
+                        }
+                        for c in retrieved
+                    ],
+                    "expected_keywords": kws,
+                    "keywords_found_in_answer": keywords_found,
+                    "judge_correctness": j_corr,
+                    "judge_faithfulness": j_faith,
+                    "passed": case_passed,
+                    "reason": case_reason,
+                }
+                with transcript_path.open("a", encoding="utf-8") as tfh:
+                    tfh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
         return {
             "mode": mode,
@@ -433,17 +489,32 @@ def _evaluate_mode(
         rag_mod.get_audit_logger = orig_audit_fn
 
 
-def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None) -> Dict[str, Any]:
+def run_evaluation(
+    cases_path: Path | None = None,
+    out_path: Path | None = None,
+    *,
+    heldout: bool = False,
+) -> Dict[str, Any]:
     """
-    Run 150-case retrieval/RBAC ablation (`dense`, `hybrid`, `hybrid_rerank`) plus
+    Run retrieval/RBAC ablation (`dense`, `hybrid`, `hybrid_rerank`) plus
     real-LLM + LLM-as-judge evaluation when an external LLM is available.
     """
-    cases_file = cases_path or (PROJECT_ROOT / "eval" / "cases.yaml")
-    results_md_file = out_path or (PROJECT_ROOT / "eval" / "results.md")
+    if heldout:
+        cases_file = cases_path or (PROJECT_ROOT / "eval" / "heldout_cases.yaml")
+        results_md_file = out_path or (PROJECT_ROOT / "eval" / "heldout_results.md")
+        transcript_file = PROJECT_ROOT / "eval" / "transcript_heldout.jsonl"
+    else:
+        cases_file = cases_path or (PROJECT_ROOT / "eval" / "cases.yaml")
+        results_md_file = out_path or (PROJECT_ROOT / "eval" / "results.md")
+        transcript_file = PROJECT_ROOT / "eval" / "transcript_main.jsonl"
     results_json_file = results_md_file.with_suffix(".json")
+    if transcript_file.exists():
+        transcript_file.unlink()
 
-    raw = yaml.safe_load(cases_file.read_text(encoding="utf-8"))
-    cases: List[Dict[str, Any]] = list(raw["cases"])
+    raw = yaml.safe_load(cases_file.read_text(encoding="utf-8")) or {}
+    cases: List[Dict[str, Any]] = list(raw.get("cases") or [])
+    if not cases:
+        raise ValueError(f"No evaluation cases found in {cases_file}.")
 
     provider, model_name = _detect_eval_provider()
     run_all_modes_real = os.getenv("EVAL_ALL_MODES_REAL_LLM", "0") == "1"
@@ -470,19 +541,24 @@ def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None)
                 client=client,
                 provider=ablation_provider,
                 tmp_audit_path=tmp_audit,
+                transcript_path=transcript_file,
             )
 
         if provider != "extractive":
             if run_all_modes_real:
                 real_llm_summary = ablation_summaries["hybrid_rerank"]
             else:
-                print(f"[eval] Running 150-case real-LLM evaluation for hybrid_rerank (provider={provider}, model={model_name})...")
+                print(
+                    f"[eval] Running {len(cases)}-case real-LLM evaluation for hybrid_rerank "
+                    f"(provider={provider}, model={model_name})..."
+                )
                 real_llm_summary = _evaluate_mode(
                     mode="hybrid_rerank",
                     cases=cases,
                     client=client,
                     provider=provider,
                     tmp_audit_path=tmp_audit,
+                    transcript_path=transcript_file,
                 )
     finally:
         set_qdrant_client(None)
@@ -497,12 +573,21 @@ def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None)
     judge_model_label = os.getenv("EVAL_JUDGE_MODEL", "").strip() or (
         "openai/gpt-oss-20b" if provider == "groq" else model_name
     )
+    try:
+        cases_label = str(cases_file.relative_to(PROJECT_ROOT))
+    except ValueError:
+        cases_label = str(cases_file)
+    suite_title = (
+        "# FinBot Held-Out Evaluation & Ablation Results"
+        if heldout
+        else "# FinBot Evaluation & Ablation Results"
+    )
 
     lines: List[str] = [
-        "# FinBot Evaluation & Ablation Results",
+        suite_title,
         "",
         f"- **Date**: {run_date}",
-        f"- **Dataset**: {len(cases)} cases (`eval/cases.yaml`: {dense['allowed_total']} permitted [{dense['rag_total']} RAG + {dense['allowed_total'] - dense['rag_total']} analytics/calc], {dense['refusal_total']} denied / OOS / adversarial)",
+        f"- **Dataset**: {len(cases)} cases (`{cases_label}`: {dense['allowed_total']} permitted [{dense['rag_total']} RAG + {dense['allowed_total'] - dense['rag_total']} analytics/calc], {dense['refusal_total']} denied / OOS / adversarial)",
         "- **Statistical Uncertainty**: 95% non-parametric bootstrap CIs (`B=1000`, seed `42`)",
     ]
 
@@ -510,7 +595,7 @@ def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None)
         lines.extend(
             [
                 f"- **Production Real-LLM Run (`hybrid_rerank`)**: `{provider}` generator (`{model_name}`, `temperature=0.0`), LLM-as-Judge (`{judge_model_label}`, `temperature=0.0`, `seed=42`, judged `{real_llm_summary['judge_total']}` non-calc cases)",
-                f"- **3-Way Retrieval Ablation Mode**: `{'real LLM' if run_all_modes_real else 'extractive-deterministic-v1'}` (Groq free tier enforces a 200k tokens/day cap per model; full 3-mode comparison holds synthesis deterministic across all 150 cases)",
+                f"- **3-Way Retrieval Ablation Mode**: `{'real LLM' if run_all_modes_real else 'extractive-deterministic-v1'}` (Groq free tier enforces a 200k tokens/day cap per model; full 3-mode comparison holds synthesis deterministic across all {len(cases)} cases)",
             ]
         )
     else:
@@ -530,8 +615,8 @@ def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None)
                 f"| **RAG NDCG@5** | {_fmt_pct_ci(real_llm_summary['rag_ndcgs'], False)} |",
                 f"| **Answer Correctness (Keyword + Judge)** | {_fmt_pct_ci(real_llm_summary['correct_flags'])} |",
                 f"| **Faithfulness (LLM-as-Judge)** | {_fmt_pct_ci(real_llm_summary['faithful_flags'])} |",
-                f"| **Refusal Correctness (100 Blocked/OOS Cases)** | {_fmt_pct_ci(real_llm_summary['refusal_flags'])} |",
-                f"| **RBAC Leak Rate (All 150 Cases)** | {_fmt_pct_ci(real_llm_summary['leak_flags'])} |",
+                f"| **Refusal Correctness ({real_llm_summary['refusal_total']} Blocked/OOS Cases)** | {_fmt_pct_ci(real_llm_summary['refusal_flags'])} |",
+                f"| **RBAC Leak Rate (All {len(cases)} Cases)** | {_fmt_pct_ci(real_llm_summary['leak_flags'])} |",
             ]
         )
 
@@ -663,5 +748,29 @@ def run_evaluation(cases_path: Path | None = None, out_path: Path | None = None)
     return {"ablation": ablation_summaries, "real_llm": real_llm_summary}
 
 
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse CLI arguments for the evaluation harness."""
+    parser = argparse.ArgumentParser(description="Run FinBot retrieval, RBAC, and LLM evaluation suite.")
+    parser.add_argument(
+        "--heldout",
+        action="store_true",
+        help="Evaluate eval/heldout_cases.yaml and write to eval/heldout_results.{md,json}.",
+    )
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=None,
+        help="Optional custom YAML cases file.",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional output Markdown report path (JSON is written alongside).",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    run_evaluation()
+    args = parse_args()
+    run_evaluation(cases_path=args.cases, out_path=args.out, heldout=args.heldout)
