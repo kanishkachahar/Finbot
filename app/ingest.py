@@ -36,7 +36,7 @@ from sentence_transformers import SentenceTransformer
 
 from app.config import get_settings
 from app.rbac import build_qdrant_filter, get_allowed_roles_for_department
-from app.security import DEPARTMENT_FILE_OWNERS, _ZERO_WIDTH_RE, inspect_prompt_injection
+from app.security import _ZERO_WIDTH_RE, DEPARTMENT_FILE_OWNERS, inspect_prompt_injection
 from app.sparse import reset_sparse_index
 
 logger = logging.getLogger("finbot.ingest")
