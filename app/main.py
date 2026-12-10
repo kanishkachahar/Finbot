@@ -9,6 +9,7 @@ from typing import List, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -191,7 +192,8 @@ async def upload_document(
         )
 
     try:
-        result = ingest_file_content(
+        result = await run_in_threadpool(
+            ingest_file_content,
             filename=file.filename or "",
             content=content,
             department=target_dept,

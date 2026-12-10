@@ -52,7 +52,10 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_UPLOAD_FILENAME_LENGTH = 255
 ALLOWED_UPLOAD_EXTENSIONS = {".md", ".markdown", ".txt", ".csv", ".pdf"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_PDF_PAGES = 100
 MAX_OCR_PAGES = 20
+MAX_OCR_RENDER_DIM = 2048
+MAX_UPLOAD_CHUNKS = 500
 _OCR_TEXT_FALLBACK_THRESHOLD = 300
 
 
@@ -448,9 +451,17 @@ def _get_ocr_engine() -> RapidOCR:
 
 
 def _ocr_pdf_page(pdf_doc: pdfium.PdfDocument, page_index: int) -> str:
-    """Render a PDF page to an image and extract text lines via RapidOCR."""
+    """Render a PDF page to an image (clamped to MAX_OCR_RENDER_DIM) and extract text via RapidOCR."""
     page = pdf_doc[page_index]
-    pil_img = page.render(scale=2.0).to_pil()
+    try:
+        page_w, page_h = page.get_size()
+        max_dim = max(float(page_w), float(page_h), 1.0)
+        render_scale = max(0.25, min(2.0, float(MAX_OCR_RENDER_DIM) / max_dim))
+    except Exception:
+        render_scale = 2.0
+    pil_img = page.render(scale=render_scale).to_pil()
+    if max(pil_img.size) > MAX_OCR_RENDER_DIM:
+        pil_img.thumbnail((MAX_OCR_RENDER_DIM, MAX_OCR_RENDER_DIM))
     result, _ = _get_ocr_engine()(np.asarray(pil_img))
     if not result:
         return ""
@@ -483,6 +494,9 @@ def chunk_pdf_bytes(
         raise
     except (PdfReadError, Exception) as exc:
         raise ValueError("Invalid or unreadable PDF file.") from exc
+
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise ValueError(f"Uploaded PDF exceeds maximum allowed page count ({MAX_PDF_PAGES} pages).")
 
     active_model = model or get_embedding_model()
     effective_max = get_model_max_seq_length(active_model)
@@ -734,6 +748,10 @@ def ingest_file_content(
 
     if not pieces:
         raise ValueError("Uploaded file contains no indexable content.")
+    if len(pieces) > MAX_UPLOAD_CHUNKS:
+        raise ValueError(
+            f"Uploaded file produces {len(pieces)} chunks, exceeding maximum allowed ({MAX_UPLOAD_CHUNKS})."
+        )
 
     _scan_upload_for_injection(pieces, raw_text=raw_text)
 

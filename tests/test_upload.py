@@ -599,4 +599,87 @@ def test_upload_blocks_prompt_injection_attack_vectors(
     assert pts == []
 
 
+def test_upload_enforces_pdf_page_limit_chunk_limit_ocr_clamp_and_threadpool(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pypdfium2 as pdfium
+
+    import app.ingest as ingest_mod
+    import app.main as main_mod
+
+    tony_tok = login_token(api_client, "Tony", "password123")
+    headers = {"Authorization": f"Bearer {tony_tok}"}
+
+    # 1. MAX_PDF_PAGES limit enforced
+    monkeypatch.setattr(ingest_mod, "MAX_PDF_PAGES", 2)
+    # Build a 3-page PDF using pypdf
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(3):
+        writer.add_blank_page(width=612, height=792)
+    buf3 = io.BytesIO()
+    writer.write(buf3)
+    resp_pages = api_client.post(
+        "/documents/upload",
+        headers=headers,
+        files={"file": ("three_pages.pdf", buf3.getvalue(), "application/pdf")},
+        data={"department": "engineering"},
+    )
+    assert resp_pages.status_code == 400
+    assert "page count" in resp_pages.json()["detail"].lower()
+
+    # 2. MAX_UPLOAD_CHUNKS limit enforced
+    monkeypatch.setattr(ingest_mod, "MAX_UPLOAD_CHUNKS", 2)
+    many_sections = "\n\n".join(f"## Section {i}\n" + ("word " * 80) for i in range(6))
+    resp_chunks = api_client.post(
+        "/documents/upload",
+        headers=headers,
+        files={"file": ("many_chunks.md", many_sections.encode("utf-8"), "text/markdown")},
+        data={"department": "engineering"},
+    )
+    assert resp_chunks.status_code == 400
+    assert "chunks" in resp_chunks.json()["detail"].lower()
+
+    # 3. OCR render size clamped to MAX_OCR_RENDER_DIM on oversized PDF pages
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _fake_ocr(arr):
+        seen_shapes.append(tuple(arr.shape))
+        return ([], None)
+
+    monkeypatch.setattr(ingest_mod, "_get_ocr_engine", lambda: _fake_ocr)
+    big_writer = PdfWriter()
+    big_writer.add_blank_page(width=3200, height=2400)
+    big_buf = io.BytesIO()
+    big_writer.write(big_buf)
+    pdf_doc = pdfium.PdfDocument(big_buf.getvalue())
+    try:
+        ingest_mod._ocr_pdf_page(pdf_doc, 0)
+    finally:
+        pdf_doc.close()
+    assert seen_shapes
+    assert max(seen_shapes[0][:2]) <= ingest_mod.MAX_OCR_RENDER_DIM
+
+    # 4. upload_document offloads ingestion via run_in_threadpool
+    threadpool_calls = {"count": 0}
+    orig_threadpool = main_mod.run_in_threadpool
+
+    async def _spy_threadpool(func, *args, **kwargs):
+        threadpool_calls["count"] += 1
+        return await orig_threadpool(func, *args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "run_in_threadpool", _spy_threadpool)
+    monkeypatch.setattr(ingest_mod, "MAX_UPLOAD_CHUNKS", 500)
+    ok_resp = api_client.post(
+        "/documents/upload",
+        headers=headers,
+        files={"file": ("threadpool_check.md", b"# OK\nAsync offload works.\n", "text/markdown")},
+        data={"department": "engineering"},
+    )
+    assert ok_resp.status_code == 200
+    assert threadpool_calls["count"] == 1
+
+
 
