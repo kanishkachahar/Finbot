@@ -32,7 +32,7 @@ services:
     environment:
       POSTGRES_DB: finbot
       POSTGRES_USER: finbot
-      POSTGRES_PASSWORD: finbot_local_postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finbot_local_postgres}  # pragma: allowlist secret
     ports:
       - "5432:5432"
     volumes:
@@ -52,7 +52,7 @@ services:
     environment:
       QDRANT_URL: http://qdrant:6333
       QDRANT_PATH: ""
-      DATABASE_URL: postgresql://finbot:finbot_local_postgres@postgres:5432/finbot
+      DATABASE_URL: postgresql://finbot:${POSTGRES_PASSWORD:-finbot_local_postgres}@postgres:5432/finbot  # pragma: allowlist secret
     ports:
       - "8000:8000"
     volumes:

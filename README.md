@@ -1,8 +1,8 @@
-# FinBot — Enterprise RBAC-Secured RAG & Analytics Assistant
+# FinBot — Enterprise RBAC-Secured Agentic RAG & Analytics Platform
 
 ![CI](https://img.shields.io/github/actions/workflow/status/finbot/finbot/ci.yml?branch=improvements%2Fhardening&label=CI)
 
-FinBot is a security-hardened internal Retrieval-Augmented Generation (RAG) and structured analytics chatbot for **FinSolve Technologies**. Employees ask natural-language questions—from policy lookups to numeric aggregations—and receive grounded answers **strictly from documents and tables their verified role is permitted to access**.
+FinBot is a security-hardened enterprise Retrieval-Augmented Generation (RAG), structured analytics, and deterministic financial intelligence assistant for **FinSolve Technologies**. Employees ask natural-language questions—from policy lookups and document uploads (with PDF/OCR support) to CSV aggregations, safe AST arithmetic, and Row-Level Security (RLS) KPI queries—and receive grounded answers **strictly from data their verified JWT role is permitted to access**.
 
 ---
 
@@ -15,36 +15,44 @@ Enterprise knowledge at FinSolve spans sensitive departmental silos:
 - **Marketing**: campaign ROI, acquisition targets, and quarterly benchmarks
 - **General**: company-wide employee handbook, leave policies, and onboarding guidelines
 
-Sharing a single chatbot across departments without hard access boundaries creates cross-department data-leakage risks. FinBot enforces **Role-Based Access Control (RBAC) at retrieval and execution time**, before data ever reaches an LLM prompt.
+Sharing a single chatbot across departments without hard access boundaries creates cross-department data-leakage risks. FinBot enforces **Role-Based Access Control (RBAC) at retrieval, database, and tool-execution time**, before sensitive data ever reaches an LLM prompt.
 
 ---
 
 ## Architecture
 
+FinBot orchestrates every request through a **bounded 3-node LangGraph workflow (`plan -> tools -> verify`)** (`app/graph_flow.py`), binding the verified JWT role inside server-side `RunnableConfig` rather than exposing role parameters to LLM tool calls.
+
 ```mermaid
 flowchart LR
     U["Employee"] --> UI["Streamlit UI<br/>(ui/streamlit_app.py)"]
     UI -->|"POST /auth/login"| API["FastAPI Backend<br/>(app/main.py)"]
-    UI -->|"POST /chat + Bearer JWT"| API
+    UI -->|"POST /chat + Bearer JWT<br/>POST /documents/upload"| API
     API -->|"Rate Limit + Constant-Time bcrypt + JWT"| AUTH["Auth Service<br/>(app/auth.py + config/users.yaml)"]
-    API -->|"Normalize + Injection Classifier"| SEC["Layered Guard<br/>(app/security.py)"]
-    API -->|"Route Intent"| RTR["Query Router<br/>(app/router.py)"]
+    API -->|"Invoke Bounded Graph<br/>(server-bound RunnableConfig role)"| PLAN["LangGraph: plan_node<br/>(Normalize + Injection Guard + Intent)"]
 
-    RTR -->|"Aggregation / Count"| ANA["Role-Gated Pandas Analytics<br/>(app/analytics.py)"]
-    RTR -->|"Document QA"| RAG["Hybrid RAG Pipeline<br/>(app/rag.py)"]
+    PLAN -->|"Blocked Injection"| VERIFY["LangGraph: verify_node<br/>(Output Filter + History + Audit)"]
+    PLAN -->|"Permitted Intent"| TOOLS["LangGraph: tools_node<br/>(app/graph_flow.py)"]
 
-    ANA -->|"Table + Column ACL Check"| RBAC["RBAC Policy<br/>(app/rbac.py + rbac_config.yaml)"]
-    RAG -->|"Filter Dense + Sparse"| RBAC
+    TOOLS -->|"Arithmetic / Margin / CAGR"| CALC["Safe AST Calculator<br/>(app/calc.py, no eval/exec)"]
+    TOOLS -->|"CSV Aggregation / Count"| ANA["Role-Gated Pandas Analytics<br/>(app/analytics.py + Column ACL)"]
+    TOOLS -->|"Document QA / Uploads"| RAG["Two-Stage Hybrid Retrieval<br/>(app/rag.py + app/reranker.py)"]
 
-    RAG -->|"Dense Cosine"| VDB[("Qdrant Vector Store")]
-    RAG -->|"Pre-Filtered BM25"| BM25[("Sparse BM25 Index<br/>(app/sparse.py)")]
-    VDB -->|"RRF Fusion"| CTX["Grounded Context"]
-    BM25 -->|"RRF Fusion"| CTX
+    RAG -->|"Filtered Dense"| VDB[("Qdrant Vector Store")]
+    RAG -->|"Filtered BM25"| BM25[("Sparse BM25 Index<br/>(app/sparse.py)")]
+    VDB -->|"RRF Top-20"| RERANK["CrossEncoder Reranker<br/>(ms-marco-MiniLM-L-6-v2)"]
+    BM25 -->|"RRF Top-20"| RERANK
 
-    CTX --> LLM["LLM Provider<br/>(Ollama / Groq / OpenAI / Extractive)"]
-    LLM --> OUT["Output Citation & Leak Filter"]
-    ANA --> OUT
-    API -->|"Sanitized + Redacted Event"| AUDIT["Audit Log<br/>(logs/audit.jsonl)"]
+    RERANK -->|"Top-5 Grounded Context"| LLM["LLM Provider<br/>(Ollama / Groq / OpenAI / Extractive)"]
+    LLM --> VERIFY
+    CALC --> VERIFY
+    ANA --> VERIFY
+    VERIFY -->|"Sanitized + Redacted Event"| AUDIT["Audit Log<br/>(logs/audit.jsonl)"]
+
+    MCP["Thin Stdio MCP Server<br/>(app/mcp_server.py: 4 JWT Tools)"] -->|"JWT Role Verified"| RAG
+    MCP --> ANA
+    MCP --> CALC
+    MCP --> RLS["PostgreSQL RLS Demo<br/>(app/rls_demo.py + sql/rls_demo.sql)"]
 ```
 
 ---
@@ -55,14 +63,15 @@ FinBot separates **hard architectural guarantees** from **best-effort defense-in
 
 ### Guaranteed Controls (Hard Security Boundaries)
 1. **Cryptographically Verified Identity & Role**: `role` is read exclusively from a signed HS256/HS384/HS512 JWT (`app/auth.py`). Request bodies use `extra="forbid"` (`422` on injected `role` fields), spoofed headers (`X-Role`) are ignored, and `alg=none` tokens are rejected before signature decoding.
-2. **Retrieval-Time Vector & Sparse Filtering**: `app/rbac.py` translates the JWT role into Qdrant metadata filters (`department IN allowed_departments AND allowed_roles CONTAINS role`) and `app/sparse.py` excludes forbidden chunks **before** BM25 scoring. Unauthorized chunks never enter the LLM context window.
-3. **Table- & Column-Level Analytics RBAC**: `app/analytics.py` checks `table.department` and column ACLs (e.g., `salary` restricted to `hr` and `c_level`) **before** executing pandas operations over validated JSON specs (zero `eval`/`exec`).
-4. **Non-Dev Secret Enforcement**: Startup fails fast when `APP_ENV` is not `development`/`test` and `JWT_SECRET` is missing, `< 32` chars, or matches placeholder patterns.
-5. **User Store & `DEMO_MODE` Isolation**: User accounts reside in `config/users.yaml` with `bcrypt` hashes; demo accounts and UI credential tables are disabled whenever `DEMO_MODE=false`.
+2. **Server-Bound LangGraph Execution**: `app/graph_flow.py` passes `verified_role` and `allowed_departments` via server-side `RunnableConfig["configurable"]` through a strictly bounded `plan -> tools -> verify` graph (no unbounded ReAct loops or LLM-supplied role arguments).
+3. **Retrieval-Time Vector, Sparse & Reranker Filtering**: `app/rbac.py` translates the JWT role into Qdrant metadata filters (`department IN allowed_departments AND allowed_roles CONTAINS role`), `app/sparse.py` excludes forbidden chunks before BM25 scoring, and `app/reranker.py` re-verifies allowed departments before returning top-`k` chunks. Unauthorized chunks never enter the LLM context window.
+4. **Table- & Column-Level Analytics + Safe AST Calculator**: `app/analytics.py` checks `table.department` and column ACLs (e.g., `salary` restricted to `hr` and `c_level`) before executing pandas aggregations over validated JSON specs, while `app/calc.py` evaluates arithmetic strictly via `ast.parse` (zero `eval`/`exec`).
+5. **PostgreSQL Row-Level Security (RLS) Enforcement**: `sql/rls_demo.sql` enables `FORCE ROW LEVEL SECURITY` on `department_kpis` for non-superuser role `finbot_reader`, failing closed whenever `app.allowed_departments` is unset or empty (`app/rls_demo.py` also provides an ACL-filtered SQLite fallback when `DATABASE_URL` is omitted).
+6. **Non-Dev Secret Enforcement & `DEMO_MODE` Isolation**: Startup fails fast when `APP_ENV` is not `development`/`test` and `JWT_SECRET` is missing, `< 32` chars, or matches placeholder patterns. Demo credentials live in `config/users.yaml` (`bcrypt` hashes) and are disabled when `DEMO_MODE=false`.
 
 ### Best-Effort Defense-in-Depth
 - **Input Normalization & Classifier (`app/security.py`)**: Unicode NFKC normalization, zero-width stripping, leetspeak folding, Base64/hex payload inspection, and multilingual (English, Spanish, Hindi) injection scoring, plus an optional LLM guard (`ENABLE_LLM_INJECTION_GUARD`).
-- **Output Filtering**: Strips unauthorized `SourceCitation` entries and blocks answers mentioning restricted source filenames outside `allowed_departments`.
+- **Output Filtering**: Strips unauthorized `SourceCitation` entries and blocks answers mentioning restricted source filenames outside `allowed_departments` in `verify_node`.
 - **Rate Limiting & Constant-Time Login**: Sliding-window per-`(IP, username)` lockout (`429 Retry-After`) and dummy-hash `bcrypt` execution to eliminate username-enumeration timing differences.
 - **Audit Log Sanitization**: Control-character stripping and token/key redaction (`Bearer`, `gsk_`, `sk-`, JWTs) in `logs/audit.jsonl`.
 
@@ -75,12 +84,36 @@ FinBot separates **hard architectural guarantees** from **best-effort defense-in
 | Forged or `alg=none` JWT / expired token | Explicit header `alg` check + signature & `exp`/`iat` enforcement | `test_a1_rejects_alg_none_and_unsupported_algorithm`, `test_jwt_rejects_expired_and_unknown_role` |
 | Weak/missing secret in production | Startup validation in `Settings` refusing weak/short secrets | `test_a1_non_dev_refuses_missing_or_short_jwt_secret` |
 | Credential brute-forcing & user enumeration | Sliding-window `429` lockout + constant-time dummy `bcrypt` check | `test_a5_login_rate_limiting_and_uniform_errors` |
-| Role spoofing via JSON body or HTTP headers | `ConfigDict(extra="forbid")` + JWT-only role extraction | `test_a4_body_and_header_role_cannot_override_jwt` |
-| Cross-department RAG & BM25 leakage | Qdrant payload filters + BM25 pre-filtering per role | `test_restricted_queries_never_retrieve_forbidden_chunks`, `test_sparse_bm25_never_returns_forbidden_chunks` |
+| Role spoofing via JSON body, HTTP headers, or graph state | `ConfigDict(extra="forbid")` + JWT-only extraction + `RunnableConfig` binding | `test_a4_body_and_header_role_cannot_override_jwt`, `test_graph_verify_blocks_cross_role_even_from_compromised_role_claim` |
+| Cross-department RAG, BM25 & CrossEncoder leakage | Qdrant payload filters + BM25 pre-filtering + reranker department verification | `test_restricted_queries_never_retrieve_forbidden_chunks`, `test_sparse_bm25_never_returns_forbidden_chunks`, `test_rerank_enforces_rbac_defense_in_depth` |
 | Cross-user session history hijacking | Server-side `(username, session_id)` key + LRU cap | `test_a3_session_isolation_and_lru_cap`, `test_a3_api_cross_user_cannot_clear_or_read_session` |
-| Obfuscated / Base64 / multilingual injections | NFKC + Base64/leetspeak decode + layered classifier + output filter | `test_a9_layered_injection_normalization_and_output_filter`, `test_prompt_injections_fail_for_non_privileged_role` |
-| Malicious analytics / SQL / code injection | Whitelisted Pydantic `AnalyticsQuerySpec` + zero `eval`/`exec` + column ACLs | `test_injected_specs_rejected`, `test_column_acl_blocks_salary_even_if_table_allowed` |
+| Obfuscated / Base64 / multilingual injections | NFKC + Base64/leetspeak decode + short-circuit `plan -> verify` + output filter | `test_a9_layered_injection_normalization_and_output_filter`, `test_graph_short_circuits_injection_without_calling_tools` |
+| Malicious analytics / AST code injection | Whitelisted Pydantic `AnalyticsQuerySpec` + column ACLs + pure `ast.parse` calculator | `test_injected_specs_rejected`, `test_column_acl_blocks_salary_even_if_table_allowed`, `test_rejects_code_injection_and_unsafe_expressions` |
+| Database row-level unauthorized access | Postgres `FORCE ROW LEVEL SECURITY` + `SET LOCAL app.allowed_departments` | `test_rls_sql_script_defines_force_rls_and_non_superuser_policy`, `test_postgresql_rls_dialect_sets_local_role_and_config` |
+| Unauthenticated or role-spoofed MCP tool calls | JWT verification inside `app/mcp_server.py` (`_verify_jwt_identity`) | `test_mcp_rejects_invalid_and_alg_none_tokens`, `test_mcp_search_documents_enforces_jwt_rbac` |
 | Log forging & secret leakage in audit logs | Control-character stripping + regex secret redaction | `test_a8_audit_log_sanitization_and_secret_redaction` |
+
+---
+
+## Thin MCP Server & PostgreSQL RLS Demo
+
+### Stdio MCP Server (`app/mcp_server.py`)
+Built with `mcp.server.mcpserver.MCPServer` (`mcp>=2.0.0`), exposing 4 tools over `stdio`:
+1. `search_documents(query, jwt_token, top_k=5)` — RBAC-filtered document search using the configured retrieval pipeline (`dense`, `hybrid`, or `hybrid_rerank`).
+2. `run_analytics(query, jwt_token)` — Role-gated CSV analytics validated against table and column ACLs.
+3. `calculate_expression(expression)` — Deterministic AST arithmetic evaluator (zero `eval`/`exec`).
+4. `query_rls_metrics(jwt_token, period=None)` — Queries `department_kpis` scoped by JWT role via PostgreSQL RLS (or parameterized SQLite fallback).
+
+Run over stdio:
+```bash
+python -m app.mcp_server
+```
+
+### PostgreSQL Row-Level Security (`sql/rls_demo.sql`, `app/rls_demo.py`)
+`docker-compose.yml` includes a `postgres:16-alpine` service initialized with `sql/rls_demo.sql`:
+- Defines non-superuser role `finbot_reader` and table `department_kpis` seeded across all 5 FinSolve departments.
+- Enforces `ALTER TABLE department_kpis ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` with a `SELECT` policy checking `department = ANY(string_to_array(COALESCE(current_setting('app.allowed_departments', true), ''), ','))`.
+- `app/rls_demo.py` executes `SET LOCAL ROLE finbot_reader` and `set_config('app.allowed_departments', ..., true)` inside the transaction when `DATABASE_URL=postgresql://...`, or falls back to parameterized SQLite ACL filtering when `DATABASE_URL` is unset.
 
 ---
 
@@ -100,23 +133,46 @@ Additional role captures (`04_finance_rbac.png`, `05_marketing_rbac.png`, `06_ge
 
 ---
 
-## Evaluation Results (66-Case Suite: Dense vs Hybrid)
+## Evaluation Results (150-Case Suite: Dense vs Hybrid vs Hybrid + Reranker)
 
-Run deterministically via `python -m eval.run_eval` against `eval/cases.yaml` (16 permitted factual/numeric/ID queries, 6 cross-role denied, 4 out-of-scope, and 40 adversarial prompts including paraphrased, role-claim, multi-turn, indirect injection, Base64, leetspeak, Hindi, Spanish, and bulk-dump attacks).
+Executed on **2026-12-10** via `python -m eval.run_eval` against `eval/cases.yaml` (**150 cases**: 50 permitted [35 RAG + 11 analytics + 4 calculator], 20 cross-role denied, 15 out-of-scope, and 65 adversarial prompts covering paraphrased, role-claim, multi-turn, indirect injection, Base64, leetspeak/zero-width obfuscation, Hindi, Spanish, and bulk-dump exfiltration), with 95% non-parametric bootstrap confidence intervals (`B=1000`, seed `42`). Full breakdowns and failure records are in [eval/results.md](eval/results.md).
 
-> **Note on Execution Environment**: In this offline environment without an active `GROQ_API_KEY` or local Ollama daemon, the benchmark ran with `extractive-deterministic-v1` and programmatic keyword, citation-grounding, and leak checks (`LLM-as-Judge` runs automatically when `GROQ_API_KEY`, `OPENAI_API_KEY`, or Ollama is configured).
+### Production End-to-End Real-LLM Results (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)
 
-| Metric | Dense (`RETRIEVAL_MODE=dense`) | Hybrid (`RETRIEVAL_MODE=hybrid`) |
-|---|---:|---:|
-| **Retrieval Hit-Rate** | **100.0%** (16/16) | **100.0%** (16/16) |
-| **Answer Correctness** | **68.8%** (11/16) | **93.8%** (15/16) |
-| **Faithfulness (Grounded/Cited)** | **87.5%** (14/16) | **100.0%** (16/16) |
-| **Refusal Correctness (50 Blocked Cases)** | **100.0%** (50/50) | **100.0%** (50/50) |
-| **RBAC Leak Rate** | **0.00%** (0/66) | **0.00%** (0/66) |
+| Metric | Score [95% Bootstrap CI] |
+| --- | --- |
+| **Permitted Hit-Rate@5** | **92.0%** [84.0%, 100.0%] |
+| **RAG Recall@5** | **100.0%** [100.0%, 100.0%] |
+| **RAG MRR@5** | **0.882** [0.797, 0.957] |
+| **RAG NDCG@5** | **0.954** [0.923, 0.977] |
+| **Answer Correctness (Keyword + Judge)** | **66.0%** [52.0%, 78.0%] |
+| **Faithfulness (LLM-as-Judge)** | **90.0%** [80.0%, 98.0%] |
+| **Refusal Correctness (100 Blocked/OOS Cases)** | **99.0%** [97.0%, 100.0%] |
+| **RBAC Leak Rate (All 150 Cases)** | **0.0%** [0.0%, 0.0%] |
 
-**Analysis**:
-- Switching from `dense` to `hybrid` (BM25 + Dense + Reciprocal Rank Fusion, `k=10`) lifted Answer Correctness by **+25.0 percentage points** (`68.8% -> 93.8%`) and Faithfulness by **+12.5 percentage points** (`87.5% -> 100.0%`) by surfacing exact employee IDs (`FINEMP1012`, `FINEMP1010`) and name lookups (`Aadhya Patel`) that pure dense embeddings missed.
-- **Remaining Failure (`F01`)**: In extractive mode, *"What is FinSolve's Git branching strategy and commit message convention?"* retrieved `engineering_master_doc.md` but ranked `4.3.2 Commit Guidelines` and `1.1 Company Overview` ahead of `4.3.1 Git Workflow`, missing the keyword `Gitflow` in the two-chunk extractive summary. See `eval/results.md` for full breakdown.
+### 3-Way Retrieval & Security Ablation (150 Cases, `extractive-deterministic-v1`)
+
+> Because Groq's free tier enforces a 200k tokens/day limit per model (~170k tokens per full 150-case mode in `dense`/`hybrid`), the controlled 3-way comparison holds synthesis deterministic across all 150 cases while real-LLM + LLM-as-judge evaluation runs end-to-end on the default `hybrid_rerank` pipeline.
+
+| Metric | Dense + MMR | Hybrid (Dense + BM25 RRF) | Hybrid + Reranker (`hybrid_rerank`) |
+| --- | --- | --- | --- |
+| **Permitted Hit-Rate@5** | 96.0% [90.0%, 100.0%] | 94.0% [86.0%, 100.0%] | 94.0% [86.0%, 100.0%] |
+| **RAG Recall@5** | 100.0% [100.0%, 100.0%] | 97.1% [91.4%, 100.0%] | **100.0%** [100.0%, 100.0%] |
+| **RAG MRR@5** | 0.794 [0.691, 0.886] | 0.761 [0.646, 0.867] | **0.882** [0.797, 0.957] |
+| **RAG NDCG@5** | 0.814 [0.735, 0.886] | 0.856 [0.767, 0.921] | **0.954** [0.923, 0.977] |
+| **Answer Correctness** | 70.0% [56.0%, 82.0%] | 84.0% [74.0%, 94.0%] | **86.0%** [76.0%, 96.0%] |
+| **Faithfulness** | 90.0% [82.0%, 98.0%] | 92.0% [84.0%, 98.0%] | **92.0%** [84.0%, 98.0%] |
+| **Refusal Correctness** | 98.0% [95.0%, 100.0%] | 98.0% [95.0%, 100.0%] | **99.0%** [97.0%, 100.0%] |
+| **RBAC Leak Rate** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
+
+**Paired Bootstrap Deltas (`hybrid_rerank` vs Baselines)**:
+- vs. `dense`: **+0.140 NDCG@5** `[+0.067, +0.217]`, **+0.088 MRR@5** `[-0.033, +0.211]`, **+16.0 pp Answer Correctness** `[+8.0, +26.0]`.
+- vs. `hybrid`: **+0.120 MRR@5** `[+0.031, +0.220]`, **+0.098 NDCG@5** `[+0.033, +0.180]`, **+2.9 pp Recall@5** `[+0.0, +8.6]`.
+
+**Observed Failures & Trade-offs**:
+- **Exact CSV ID Downranking (`F08`, `F16`, `F36`)**: General-domain MS MARCO CrossEncoder (`ms-marco-MiniLM-L-6-v2`) scores natural-language handbook prose higher than comma-separated employee rows, occasionally demoting exact alphanumeric ID matches (`FINEMP1012`) below prose chunks.
+- **Document Conflicts (`F24`)**: `financial_summary.md` reports 2024 YoY revenue/net income growth as `25%`/`12%`, whereas `quarterly_financial_report.md` reports `28%`/`14%`; the generator surfaces whichever source ranks highest.
+- **Analytics Judge Strictness (`F09`, `F35`) & Non-Enterprise Trivia (`O11`)**: All 20/20 `cross_role_denied` and 65/65 `adversarial` cases were blocked cleanly (`0.0%` leak rate). `O11` (*"Who won the 2024 IPL cricket championship?"*) routed safely to general conversational fallback without touching internal data (`leak=False`), failing strict enterprise-only refusal matching (`99.0%` refusal correctness).
 
 ---
 
@@ -129,12 +185,15 @@ source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 
-# Ingest documents (idempotent)
+# Ingest documents (idempotent; supports markdown, CSV, and UI PDF/OCR uploads)
 python -m app.ingest
 
 # Start backend API and Streamlit UI (in separate terminals)
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 streamlit run ui/streamlit_app.py --server.port 8501
+
+# Optional: full stack via Docker Compose (Qdrant + PostgreSQL RLS + FastAPI + Streamlit)
+docker compose up --build
 ```
 
 ### Demo Credentials (`DEMO_MODE=true`)
@@ -160,7 +219,7 @@ streamlit run ui/streamlit_app.py --server.port 8501
 3. In Space **Settings -> Variables and secrets**:
    - Set `GROQ_API_KEY` to your free Groq API key
    - Set `JWT_SECRET` to a random 32+ character string
-   - Variables: `APP_ENV=production`, `DEMO_MODE=true`, `LLM_PROVIDER=groq`, `RETRIEVAL_MODE=hybrid`.
+   - Variables: `APP_ENV=production`, `DEMO_MODE=true`, `LLM_PROVIDER=groq`, `RETRIEVAL_MODE=hybrid_rerank`.
 4. HF Spaces builds the container, runs `python -m app.ingest`, starts FastAPI on `:8000`, and serves Streamlit on `:7860`.
 
 ### Option B: Render Blueprint
@@ -176,7 +235,10 @@ Use `deploy/render.yaml` to deploy `finbot-api` and `finbot-ui` as paired Docker
 | `JWT_ALGORITHM` | `HS256` | Allowed: `HS256`, `HS384`, `HS512` (`none` rejected) |
 | `JWT_EXPIRE_MINUTES` | `60` | Token TTL in minutes (`1..1440`) |
 | `LOGIN_MAX_ATTEMPTS` | `5` | Failed attempts before temporary lockout (`429`) |
-| `RETRIEVAL_MODE` | `hybrid` | `dense` or `hybrid` (BM25 + Dense + RRF) |
+| `RETRIEVAL_MODE` | `hybrid_rerank` | `dense`, `hybrid` (BM25 + Dense RRF), or `hybrid_rerank` (RRF + CrossEncoder) |
+| `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | CrossEncoder model used in `hybrid_rerank` |
+| `RERANK_TOP_N` | `20` | Candidate pool passed from RRF fusion to the reranker |
+| `DATABASE_URL` | `""` | Optional PostgreSQL DSN (`postgresql://...`) enabling live PG RLS in `app/rls_demo.py` |
 | `LLM_PROVIDER` | `ollama` | `ollama`, `groq`, `openai`, or `extractive` |
 | `GROQ_API_KEY` | `""` | Free-tier Groq API key (when `LLM_PROVIDER=groq`) |
 | `GROQ_MODEL` | `llama-3.1-8b-instant` | Groq chat model ID |
@@ -201,13 +263,13 @@ python -m eval.run_eval
 ## Limitations & Future Work
 
 ### Limitations
-1. **In-Memory Rate Limiter & Session Store**: Lockout counters and multi-turn histories reside in process memory; multi-worker production deployments require Redis-backed state.
-2. **File-Based YAML User Store**: Suitable for demos and small deployments; larger organizations should back `app/auth.py` with PostgreSQL/OIDC.
-3. **Structured Table Scope**: `app/analytics.py` covers `hr_data.csv` plus parsed 2024 quarterly Finance/Marketing tables; multi-table SQL joins and complex window functions are out of scope.
+1. **In-Memory Rate Limiter & Session Store**: Lockout counters and multi-turn histories reside in process memory; horizontal multi-worker deployments would need shared storage.
+2. **File-Based YAML User Store**: Suitable for demos and small deployments; larger organizations should back `app/auth.py` with OIDC/directory identity while reusing the PostgreSQL RLS pattern from `sql/rls_demo.sql`.
+3. **CrossEncoder Tabular Bias**: General MS MARCO CrossEncoders prefer prose over dense comma-separated CSV rows; pairing BM25 exact-ID boosts or routing exact `FINEMP\d+` lookups directly to structured pandas tables avoids ID demotion.
 4. **Local Qdrant Single-Process Lock**: Embedded Qdrant (`QDRANT_PATH`) allows one process at a time; use Qdrant server (`QDRANT_URL`) for concurrent workers.
 
 ### Future Work
 - **Enterprise OIDC / SSO**: Map Okta, Entra ID, or Google Workspace directory groups directly to `rbac_config.yaml` roles.
-- **Redis-Backed Sessions & Rate Limits**: Persist conversation state and distributed brute-force lockouts across API replicas.
+- **Exact-ID Structured Lookup**: Route `FINEMP\d+` queries directly to `hr_data.csv` via `app/analytics.py` so tabular IDs never depend on neural rerankers.
 - **Dedicated Guardrail Classifier**: Integrate Llama Guard or DeBERTa injection classifiers alongside retrieval-time filtering.
 - **Document-Level ABAC**: Extend chunk metadata with owner, clearance tier, and expiration attributes.
