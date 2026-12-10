@@ -5,7 +5,7 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_ENV=production \
-    DEMO_MODE=true \
+    DEMO_MODE=false \
     LLM_PROVIDER=groq \
     GROQ_MODEL=llama-3.1-8b-instant \
     RETRIEVAL_MODE=hybrid \

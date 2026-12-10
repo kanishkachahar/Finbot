@@ -8,7 +8,7 @@ services:
       - key: APP_ENV
         value: production
       - key: DEMO_MODE
-        value: "true"
+        value: "false"
       - key: LLM_PROVIDER
         value: groq
       - key: GROQ_MODEL
@@ -31,4 +31,4 @@ services:
       - key: API_BASE_URL
         sync: false
       - key: DEMO_MODE
-        value: "true"
+        value: "false"

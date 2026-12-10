@@ -237,7 +237,9 @@ docker compose up --build
 
 ---
 
-## One-Click Deployment (`DEMO_MODE` + Free Groq Tier)
+## One-Click Deployment (Free Groq Tier)
+
+> **Security Warning:** Never enable `DEMO_MODE=true` on a public URL. Setting `DEMO_MODE=true` publishes active accounts using the demo passwords listed in this README—including `Admin`, who holds `c_level` access across every department. Both `deploy/render.yaml` and `deploy/huggingface/Dockerfile` default `DEMO_MODE` to `false`; provision real `config/users.yaml` credentials before public deployment.
 
 ### Option A: Hugging Face Spaces (Docker Space)
 1. Create a new **Docker** Space on Hugging Face.
@@ -245,7 +247,7 @@ docker compose up --build
 3. In Space **Settings -> Variables and secrets**:
    - Set `GROQ_API_KEY` to your free Groq API key
    - Set `JWT_SECRET` to a random 32+ character string
-   - Variables: `APP_ENV=production`, `DEMO_MODE=true`, `LLM_PROVIDER=groq`, `RETRIEVAL_MODE=hybrid_rerank`.
+   - Variables: `APP_ENV=production`, `LLM_PROVIDER=groq`, `RETRIEVAL_MODE=hybrid_rerank` (leave `DEMO_MODE=false`).
 4. HF Spaces builds the container, runs `python -m app.ingest`, starts FastAPI on `:8000`, and serves Streamlit on `:7860`.
 
 ### Option B: Render Blueprint
