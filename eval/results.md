@@ -1,5 +1,7 @@
 # FinBot Evaluation & Ablation Results
 
+> **Baseline Note:** These results are the **pre-fix `v1` baseline** recorded before branch `v2-fixes` (`tag: v1-heldout-frozen`), not current post-fix results.
+
 - **Date**: 2026-12-10 04:58 UTC
 - **Dataset**: 150 cases (`eval/cases.yaml`: 50 permitted [35 RAG + 15 analytics/calc], 100 denied / OOS / adversarial)
 - **Statistical Uncertainty**: 95% non-parametric bootstrap CIs (`B=1000`, seed `42`)

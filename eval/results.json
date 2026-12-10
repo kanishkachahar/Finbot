@@ -1,4 +1,5 @@
 {
+  "note": "Pre-fix v1 baseline recorded before branch v2-fixes (not current results).",
   "date": "2026-12-10 04:58 UTC",
   "provider": "groq",
   "model": "qwen/qwen3.8-27b",
