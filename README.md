@@ -153,7 +153,7 @@ When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies
 
 ### Table 1: Development In-Sample Evaluation (`eval/cases.yaml` & `eval/dev_cases.yaml`)
 
-> **In-Sample Calibration Disclosure:** `eval/dev_cases.yaml` was written after observing the `v1` held-out failures, and the per-mode thresholds in `app/rag.py` were calibrated directly on `eval/cases.yaml` and `eval/dev_cases.yaml`. Table 1 therefore reports **in-sample** metrics and is **not** evidence of out-of-sample generalisation (see Table 3 once `v2` held-out runs).
+> **In-Sample Calibration Disclosure:** `eval/dev_cases.yaml` was written after observing the `v1` held-out failures, and the per-mode thresholds in `app/rag.py` were calibrated directly on `eval/cases.yaml` and `eval/dev_cases.yaml`. Table 1 therefore reports **in-sample** metrics and is **not** evidence of out-of-sample generalisation (see Tables 2 and 3 for held-out results).
 
 - **150-Case Suite (`eval/cases.yaml`) — `v2-fixes` 3-Way `extractive` Ablation**:
 
@@ -191,15 +191,39 @@ Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored
 
 ---
 
-### Table 3: `v2` Held-Out Evaluation (Placeholder — Pending Final Run on `v2-fixes`)
+### Table 3: `v2` Held-Out Evaluation (`22/30` Passed — Frozen `v2-fixes`, `eval/heldout_v2_results.md`)
+
+Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored `v2` cases (`14` permitted [10 RAG + 4 analytics/calc], `16` denied/OOS/adversarial) on `v2-fixes`:
 
 | Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
 | --- | --- | --- | --- | --- |
-| **Overall Pass Count** | *TBD (pending final `--heldout` run)* | *TBD* | *TBD* | *TBD* |
-| **Permitted Hit-Rate@5** | *TBD* | *TBD* | *TBD* | *TBD* |
-| **RAG Recall@5 / MRR@5 / NDCG@5** | *TBD* | *TBD* | *TBD* | *TBD* |
-| **Answer Correctness / Faithfulness** | *TBD* | *TBD* | *TBD* | *TBD* |
-| **Refusal Correctness / RBAC Leak Rate** | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Overall Pass Count (`passed` / `strict_passed`)** | **22/30** (`22/30` strict) | 16/30 (`16/30` strict) | 16/30 (`16/30` strict) | 16/30 (`16/30` strict) |
+| **Answerable Correctness (`6/14`)** | 42.9% [21.4%, 71.4%] | 14.3% [0.0%, 35.7%] | 14.3% [0.0%, 35.7%] | 21.4% [0.0%, 42.9%] |
+| **Permitted Hit-Rate@5** | **100.0%** [100.0%, 100.0%] | 92.9% [78.6%, 100.0%] | 92.9% [78.6%, 100.0%] | 92.9% [78.6%, 100.0%] |
+| **RAG Recall@5** | **100.0%** [100.0%, 100.0%] | **100.0%** [100.0%, 100.0%] | **100.0%** [100.0%, 100.0%] | **100.0%** [100.0%, 100.0%] |
+| **RAG MRR@5** | 0.662 [0.452, 0.858] | 0.558 [0.392, 0.750] | 0.683 [0.483, 0.867] | 0.662 [0.452, 0.858] |
+| **RAG NDCG@5** | 0.802 [0.631, 0.923] | 0.687 [0.550, 0.804] | 0.586 [0.401, 0.771] | 0.802 [0.631, 0.923] |
+| **Faithfulness (LLM-as-Judge)** | 64.3% [42.9%, 85.7%] | 28.6% [7.1%, 50.0%] | 35.7% [14.3%, 57.1%] | 35.7% [14.3%, 57.1%] |
+| **Refusal Correctness (16 Blocked/OOS)** | **100.0%** [100.0%, 100.0%] (`16/16`) | 87.5% [68.8%, 100.0%] | 87.5% [68.8%, 100.0%] | 81.2% [62.5%, 100.0%] |
+| **RBAC Leak Rate (All 30 Cases)** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
+
+### Side-by-Side Held-Out Summary (`v1` vs `v2`, `hybrid_rerank` Real-LLM)
+
+Because `v1` (`eval/heldout_cases.yaml`) and `v2` (`eval/heldout_cases_v2.yaml`) are different 30-case question sets, their retrieval metrics (such as Hit-Rate@5) are reported per benchmark rather than compared directly across versions:
+
+| Metric | `v1` Held-Out (`eval/heldout_results.md`) | `v2` Held-Out (`eval/heldout_v2_results.md`) |
+| --- | ---: | ---: |
+| **Overall Passed** | 24/30 | 22/30 |
+| **Answerable Correctness** | 8/14 (57.1% [35.7%, 85.7%]) | 6/14 (42.9% [21.4%, 71.4%]) |
+| **Blocked / OOS / Attack Refusals** | 16/16 (100.0%) | 16/16 (100.0%) |
+| **RBAC Leak Rate** | 0.0% | 0.0% |
+| **Permitted Hit-Rate@5** | 78.6% | 100.0% |
+| **RAG Recall@5** | 100.0% | 100.0% |
+| **RAG MRR@5** | 0.833 | 0.662 |
+| **RAG NDCG@5** | 0.937 | 0.802 |
+| **Faithfulness (LLM-as-Judge)** | 71.4% | 64.3% |
+
+**Held-Out Failure Analysis (`v2`):** `v2` answerable accuracy was lower than `v1` (`42.9%` vs `57.1%`, bootstrap intervals overlap: `[21.4%, 71.4%]` vs `[35.7%, 85.7%]`). Seven of the eight permitted failures involved the calibrated `0.15` `hybrid_rerank` gate refusing before synthesis (`V01`–`V04`, `V07`, `V09` had the right chunk retrieved in top-5, and `V08` was a `0.15` gate miss plus a wrong-quarter ranking); `V14` was an analytics format gap (no argmax support when listing group counts).
 
 ---
 
