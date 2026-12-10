@@ -62,10 +62,15 @@ app.add_middleware(
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    direct_ip = request.client.host if request.client else "unknown"
+    proxy_count = get_settings().trusted_proxy_count
+    if proxy_count > 0:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+            if len(parts) >= proxy_count:
+                return parts[-proxy_count]
+    return direct_ip
 
 
 @app.post("/auth/login", response_model=TokenResponse, tags=["Auth"])

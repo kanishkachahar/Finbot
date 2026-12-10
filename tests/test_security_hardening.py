@@ -310,3 +310,81 @@ def test_a10_restricted_and_not_found_replies_are_identical(
             ),
         )
         reset_sparse_index()
+
+
+def test_rate_limiter_ignores_spoofed_xff_and_honors_trusted_proxy_count(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.auth import get_rate_limiter
+
+    monkeypatch.setenv("LOGIN_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "0")
+    get_settings.cache_clear()
+
+    # With TRUSTED_PROXY_COUNT=0, rotating X-Forwarded-For cannot bypass lockout
+    for i in range(3):
+        r = api_client.post(
+            "/auth/login",
+            headers={"X-Forwarded-For": f"203.0.113.{i + 1}"},
+            json={"username": "Tony", "password": "wrong"},
+        )
+        assert r.status_code == 401
+    r_locked = api_client.post(
+        "/auth/login",
+        headers={"X-Forwarded-For": "203.0.113.99"},
+        json={"username": "Tony", "password": "password123"},
+    )
+    assert r_locked.status_code == 429
+
+    # With TRUSTED_PROXY_COUNT=2, uses the 2nd IP from the right
+    get_rate_limiter().reset()
+    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "2")
+    get_settings.cache_clear()
+    for spoofed in ("1.1.1.1", "2.2.2.2", "3.3.3.3"):
+        r = api_client.post(
+            "/auth/login",
+            headers={"X-Forwarded-For": f"{spoofed}, 198.51.100.10, 10.0.0.1"},
+            json={"username": "Tony", "password": "wrong"},
+        )
+        assert r.status_code == 401
+    # Same real client IP (198.51.100.10, 2nd from right) is now locked even with new spoofed left IP
+    r_locked_proxy = api_client.post(
+        "/auth/login",
+        headers={"X-Forwarded-For": "4.4.4.4, 198.51.100.10, 10.0.0.2"},
+        json={"username": "Tony", "password": "password123"},
+    )
+    assert r_locked_proxy.status_code == 429
+
+    # Different real client IP (2nd from right) is unaffected
+    r_other_client = api_client.post(
+        "/auth/login",
+        headers={"X-Forwarded-For": "4.4.4.4, 198.51.100.20, 10.0.0.2"},
+        json={"username": "Tony", "password": "password123"},
+    )
+    assert r_other_client.status_code == 200
+
+
+def test_rate_limiter_concurrent_failures_trigger_lockout(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+
+    monkeypatch.setenv("LOGIN_MAX_ATTEMPTS", "5")
+    get_settings.cache_clear()
+
+    def attempt(idx: int) -> int:
+        return api_client.post(
+            "/auth/login",
+            json={"username": "Bruce", "password": f"wrong_{idx}"},
+        ).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        codes = list(pool.map(attempt, range(10)))
+
+    assert codes.count(429) >= 5, f"Expected >=5 lockouts from 10 concurrent failures, got {codes}"
+    assert codes.count(401) <= 5
+    # Subsequent valid login is also locked out
+    after = api_client.post("/auth/login", json={"username": "Bruce", "password": "securepass"})
+    assert after.status_code == 429

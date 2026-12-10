@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     login_max_attempts: int = 5
     login_window_seconds: int = 300
     login_lockout_seconds: int = 300
+    trusted_proxy_count: int = Field(default=0, ge=0)
 
     data_dir: str = "data"
     rbac_config_path: str = "config/rbac_config.yaml"

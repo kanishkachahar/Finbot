@@ -36,11 +36,13 @@ class UserRecord:
 
 
 class LoginRateLimiter:
-    """Sliding-window failed-login limiter with temporary lockout."""
+    """Sliding-window failed-login limiter with temporary lockout and concurrency reservation."""
 
     def __init__(self) -> None:
         self._failures: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
         self._ip_failures: Dict[str, Deque[float]] = defaultdict(deque)
+        self._in_flight: Dict[Tuple[str, str], int] = defaultdict(int)
+        self._ip_in_flight: Dict[str, int] = defaultdict(int)
         self._lockouts: Dict[Tuple[str, str], float] = {}
         self._lock = threading.Lock()
 
@@ -48,6 +50,47 @@ class LoginRateLimiter:
         cutoff = now - window
         while dq and dq[0] < cutoff:
             dq.popleft()
+
+    def begin_attempt(self, client_ip: str, username: str) -> None:
+        """Atomically check lockout/limits and reserve an in-flight attempt slot."""
+        settings = get_settings()
+        now = time.monotonic()
+        key = (client_ip, username.strip().lower())
+        with self._lock:
+            until = self._lockouts.get(key)
+            if until and until > now:
+                retry_after = max(1, int(until - now))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            if until and until <= now:
+                self._lockouts.pop(key, None)
+
+            dq = self._failures[key]
+            self._prune(dq, now, settings.login_window_seconds)
+            in_flight_user = self._in_flight[key]
+            if len(dq) + in_flight_user >= settings.login_max_attempts:
+                if not until or until <= now:
+                    self._lockouts[key] = now + settings.login_lockout_seconds
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Try again later.",
+                    headers={"Retry-After": str(settings.login_lockout_seconds)},
+                )
+
+            ip_dq = self._ip_failures[client_ip]
+            self._prune(ip_dq, now, settings.login_window_seconds)
+            if len(ip_dq) + self._ip_in_flight[client_ip] >= settings.login_max_attempts * 3:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed login attempts. Try again later.",
+                    headers={"Retry-After": str(settings.login_lockout_seconds)},
+                )
+
+            self._in_flight[key] = in_flight_user + 1
+            self._ip_in_flight[client_ip] += 1
 
     def check_allowed(self, client_ip: str, username: str) -> None:
         settings = get_settings()
@@ -73,6 +116,38 @@ class LoginRateLimiter:
                     detail="Too many failed login attempts. Try again later.",
                     headers={"Retry-After": str(settings.login_lockout_seconds)},
                 )
+
+    def finish_attempt(self, client_ip: str, username: str, *, success: bool) -> None:
+        """Release the in-flight reservation and record success or failure atomically."""
+        settings = get_settings()
+        now = time.monotonic()
+        key = (client_ip, username.strip().lower())
+        with self._lock:
+            if self._in_flight.get(key, 0) > 1:
+                self._in_flight[key] -= 1
+            else:
+                self._in_flight.pop(key, None)
+            if self._ip_in_flight.get(client_ip, 0) > 1:
+                self._ip_in_flight[client_ip] -= 1
+            else:
+                self._ip_in_flight.pop(client_ip, None)
+
+            if success:
+                self._failures.pop(key, None)
+                self._lockouts.pop(key, None)
+                return
+
+            dq = self._failures[key]
+            self._prune(dq, now, settings.login_window_seconds)
+            dq.append(now)
+
+            ip_dq = self._ip_failures[client_ip]
+            self._prune(ip_dq, now, settings.login_window_seconds)
+            ip_dq.append(now)
+
+            if len(dq) >= settings.login_max_attempts:
+                self._lockouts[key] = now + settings.login_lockout_seconds
+                dq.clear()
 
     def record_failure(self, client_ip: str, username: str) -> None:
         settings = get_settings()
@@ -101,6 +176,8 @@ class LoginRateLimiter:
         with self._lock:
             self._failures.clear()
             self._ip_failures.clear()
+            self._in_flight.clear()
+            self._ip_in_flight.clear()
             self._lockouts.clear()
 
 
@@ -160,25 +237,28 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
 
 def authenticate_user(username: str, password: str, *, client_ip: str = "local") -> UserRecord:
     """
-    Authenticate user with constant-time bcrypt verification and rate-limit protection.
+    Authenticate user with constant-time bcrypt verification and atomic rate-limit protection.
     """
     limiter = get_rate_limiter()
-    limiter.check_allowed(client_ip, username)
+    limiter.begin_attempt(client_ip, username)
 
-    users = load_users()
-    record = users.get(username.strip().lower())
-    target_hash = record.password_hash if record else _DUMMY_BCRYPT_HASH
-    password_ok = verify_password(password, target_hash)
+    success = False
+    try:
+        users = load_users()
+        record = users.get(username.strip().lower())
+        target_hash = record.password_hash if record else _DUMMY_BCRYPT_HASH
+        password_ok = verify_password(password, target_hash)
+        success = bool(record and password_ok)
+    finally:
+        limiter.finish_attempt(client_ip, username, success=success)
 
-    if not record or not password_ok:
-        limiter.record_failure(client_ip, username)
+    if not success or not record:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    limiter.record_success(client_ip, username)
     return record
 
 
