@@ -562,13 +562,26 @@ def post_json_with_retry(
     """POST JSON with automatic Retry-After / exponential backoff on HTTP 429 or 503."""
     with httpx.Client(timeout=timeout) as http:
         for attempt in range(max_retries + 1):
-            resp = http.post(url, json=json_payload, headers=headers)
+            try:
+                resp = http.post(url, json=json_payload, headers=headers)
+            except (httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
+                if attempt < max_retries:
+                    wait_s = min(30.0, 2.5 * (2**attempt))
+                    logger.warning("Upstream timeout (%s) from %s; retrying in %.1fs", type(exc).__name__, url, wait_s)
+                    time.sleep(wait_s)
+                    continue
+                raise
             if resp.status_code in {429, 503} and attempt < max_retries:
+                if resp.headers.get("x-should-retry", "").strip().lower() == "false":
+                    resp.raise_for_status()
                 retry_after = resp.headers.get("retry-after", "").strip()
                 try:
-                    wait_s = max(1.0, min(60.0, float(retry_after))) if retry_after else min(30.0, 2.5 * (2**attempt))
+                    raw_wait = float(retry_after) if retry_after else 0.0
                 except ValueError:
-                    wait_s = min(30.0, 2.5 * (2**attempt))
+                    raw_wait = 0.0
+                if raw_wait > 120.0:
+                    resp.raise_for_status()
+                wait_s = max(1.0, min(60.0, raw_wait)) if raw_wait > 0 else min(30.0, 2.5 * (2**attempt))
                 logger.warning("Upstream HTTP %d from %s; retrying in %.1fs", resp.status_code, url, wait_s)
                 time.sleep(wait_s)
                 continue
@@ -589,12 +602,14 @@ def _call_openai_compatible(
         raise RuntimeError(f"Missing API key for model '{model}'")
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {
+    payload: Dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": settings.llm_temperature,
         "max_tokens": settings.llm_max_tokens,
     }
+    if "gpt-oss" in model.lower():
+        payload["reasoning_effort"] = "low"
     data = post_json_with_retry(url, json_payload=payload, headers=headers, timeout=60.0)
     choices = data.get("choices", [])
     if not choices:
