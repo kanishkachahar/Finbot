@@ -827,5 +827,23 @@ def test_upload_5mb_single_line_rejects_under_2s(api_client: TestClient) -> None
         assert elapsed < 2.0, f"{fname} took too long to reject: {elapsed:.2f}s"
 
 
+def test_upload_rejects_zero_width_protected_filename_spoof(api_client: TestClient) -> None:
+    from app.ingest import validate_upload_filename
+
+    for spoofed in ("hr\u200b_data.csv", "HR\ufeff_DATA.CSV", "employee_\u00adhandbook.md"):
+        with pytest.raises(ValueError, match="protected dataset file"):
+            validate_upload_filename(spoofed)
+
+    natasha_tok = login_token(api_client, "Natasha", "hrpass123")
+    resp = api_client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {natasha_tok}"},
+        files={"file": ("hr\u200b_data.csv", b"employee_id,salary\nFINEMP9999,100\n", "text/csv")},
+        data={"department": "hr"},
+    )
+    assert resp.status_code == 400
+    assert "protected dataset file" in resp.json()["detail"].lower()
+
+
 
 

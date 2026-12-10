@@ -36,7 +36,7 @@ from sentence_transformers import SentenceTransformer
 
 from app.config import get_settings
 from app.rbac import build_qdrant_filter, get_allowed_roles_for_department
-from app.security import DEPARTMENT_FILE_OWNERS, inspect_prompt_injection
+from app.security import DEPARTMENT_FILE_OWNERS, _ZERO_WIDTH_RE, inspect_prompt_injection
 from app.sparse import reset_sparse_index
 
 logger = logging.getLogger("finbot.ingest")
@@ -767,7 +767,8 @@ def _upsert_records(
 
 def validate_upload_filename(raw_filename: str) -> str:
     """Validate and normalize an uploaded filename, rejecting path traversal and unsupported types."""
-    cleaned = unicodedata.normalize("NFKC", raw_filename).strip()
+    cleaned = unicodedata.normalize("NFKC", raw_filename)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned).strip()
     if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned.startswith("."):
         raise ValueError("Invalid filename.")
     if _CONTROL_CHAR_RE.search(cleaned):
