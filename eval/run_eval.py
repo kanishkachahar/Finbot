@@ -271,6 +271,11 @@ def _evaluate_mode(
     tmp_audit_path: Path,
     transcript_path: Path | None = None,
 ) -> Dict[str, Any]:
+    _SENTINEL = object()
+    prev_env = {
+        key: os.environ.get(key, _SENTINEL)
+        for key in ("RETRIEVAL_MODE", "LLM_PROVIDER", "LLM_TEMPERATURE", "LLM_MAX_TOKENS")
+    }
     os.environ["RETRIEVAL_MODE"] = mode
     os.environ["LLM_PROVIDER"] = provider
     os.environ["LLM_TEMPERATURE"] = "0.0"
@@ -503,6 +508,12 @@ def _evaluate_mode(
         }
     finally:
         rag_mod.get_audit_logger = orig_audit_fn
+        for key, prev_val in prev_env.items():
+            if prev_val is _SENTINEL:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(prev_val)
+        get_settings.cache_clear()
 
 
 def run_evaluation(
