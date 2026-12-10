@@ -9,6 +9,7 @@ from mcp.server.mcpserver import MCPServer
 
 from app.analytics import (
     AnalyticsAccessError,
+    AnalyticsNotFoundError,
     AnalyticsValidationError,
     parse_analytics_spec_deterministic,
     validate_and_execute_spec,
@@ -101,7 +102,7 @@ def run_analytics(query: str, jwt_token: str) -> Dict[str, Any]:
             "answer": answer,
             "source": citation.model_dump(),
         }
-    except (AnalyticsAccessError, AnalyticsValidationError):
+    except (AnalyticsAccessError, AnalyticsValidationError, AnalyticsNotFoundError):
         return {"role": role, "status": "denied", "answer": REFUSAL_MESSAGE, "source": None}
 
 

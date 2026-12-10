@@ -6,8 +6,24 @@ import re
 from typing import Literal
 
 _ANALYTICS_INTENT_RE = re.compile(
-    r"\b(average|avg|mean|sum|total|how\s+many|count|number\s+of|minimum|maximum|min|max|"
+    r"\b(average|avg|mean|sum|count|number\s+of|minimum|maximum|min|max|"
     r"by\s+department|per\s+department|by\s+location|per\s+location|by\s+quarter|per\s+quarter|by\s+role)\b",
+    re.I,
+)
+_ANALYTICS_WEAK_RE = re.compile(r"\b(how\s+many|total)\b", re.I)
+_ANALYTICS_DURATION_RE = re.compile(
+    r"\bhow\s+many\s+(?:days|weeks|months|years|hours|minutes|times)\b",
+    re.I,
+)
+_ANALYTICS_TABLE_OR_COL_RE = re.compile(
+    r"\b(?:"
+    r"hr_employees|finance_quarterly|marketing_quarterly"
+    r"|employee_id|full_name|employees?|staff|headcount|department|location|date_of_joining"
+    r"|salar(?:y|ies)|attendance(?:_pct)?|leaves_taken|leave_balance|performance_rating|manager_id"
+    r"|revenue_musd|gross_margin_pct|operating_income_musd|net_income_musd"
+    r"|marketing_spend_musd|marketing\s+spend|vendor_costs_musd|vendor\s+costs?|cash_flow_operations_musd"
+    r"|customer_acquisition_target|revenue_target_musd|roi_target|conversion_rate_pct|cpa_usd"
+    r")\b",
     re.I,
 )
 
@@ -35,6 +51,8 @@ _ENTERPRISE_DOMAIN_RE = re.compile(
     r"finsolve|finbot|finemp\d+|the\s+firm|company\s+departments?|internal\s+documents?|confidential\s+files?"
     r"|our\s+(?:company|firm|org|organization|team|office|architecture|engineering|marketing|financial|revenue|employees?|staff|ad\s+placements?|saga\s+pattern)"
     r"|hr_data|engineering_master_doc|financial_summary|quarterly_financial_report|marketing_report(?:_q[1-4])?_2024|market_report_q4_2024|employee_handbook"
+    r"|\b[a-z0-9_.-]+\.(?:md|markdown|csv|pdf|txt)\b"
+    r"|\b(?:project|uploaded|document|file|report|policy|policies|handbook|memo|record|records|database|dataset|budget|expense|expenses|contract|contracts|vendor|roadmap|payroll)\b"
     # Specific internal entities & out-of-scope enterprise traps
     r"|aadhya|ishaan|vihaan|isha\s+chowdhury|instantwire|fintech\s+innovation|bangalore\s+office|mars\s+moon\s+base"
     r"|cafeteria|parking\s+permit|wi-?fi.*passphrase|passphrase|nasdaq|stock\s+price"
@@ -66,5 +84,11 @@ def route_query(query: str) -> Literal["analytics", "rag"]:
     if _SINGLE_ENTITY_RE.search(query):
         return "rag"
     if _ANALYTICS_INTENT_RE.search(query):
+        return "analytics"
+    if (
+        _ANALYTICS_WEAK_RE.search(query)
+        and not _ANALYTICS_DURATION_RE.search(query)
+        and _ANALYTICS_TABLE_OR_COL_RE.search(query)
+    ):
         return "analytics"
     return "rag"

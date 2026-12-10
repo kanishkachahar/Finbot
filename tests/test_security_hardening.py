@@ -9,12 +9,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.analytics import AnalyticsNotFoundError, AnalyticsQuerySpec, FilterSpec, validate_and_execute_spec
 from app.audit import AuditLogger, sanitize_log_value
 from app.auth import decode_access_token, reload_users
 from app.config import Settings, get_settings
-from app.rag import REFUSAL_MESSAGE, SessionHistoryStore
+from app.rag import REFUSAL_MESSAGE, SessionHistoryStore, normalize_refusal_reply
 from app.schemas import SourceCitation
 from app.security import filter_output_for_role, inspect_prompt_injection
+from app.sparse import reset_sparse_index
 from tests.conftest import login_token
 
 
@@ -201,3 +203,110 @@ def test_a9_layered_injection_normalization_and_output_filter() -> None:
     assert redacted is True
     assert ans == REFUSAL_MESSAGE
     assert safe_cites == []
+
+
+# A10: Restricted and Not-Found replies are identical across RAG, analytics, uploads, and LLM normalization
+def test_a10_restricted_and_not_found_replies_are_identical(
+    api_client: TestClient,
+    test_qdrant_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchValue
+
+    tony_tok = login_token(api_client, "Tony", "password123")
+    natasha_tok = login_token(api_client, "Natasha", "hrpass123")
+    tony_headers = {"Authorization": f"Bearer {tony_tok}"}
+    natasha_headers = {"Authorization": f"Bearer {natasha_tok}"}
+
+    # 1. RAG (extractive): restricted query vs non-existent query produce identical reply & empty sources
+    r_restricted = api_client.post(
+        "/chat",
+        headers=tony_headers,
+        json={"message": "What is Aadhya Patel's salary in hr_data.csv?"},
+    ).json()
+    r_not_found = api_client.post(
+        "/chat",
+        headers=tony_headers,
+        json={"message": "What is FinSolve's Mars moon base shuttle schedule?"},
+    ).json()
+    assert r_restricted["answer"] == REFUSAL_MESSAGE
+    assert r_not_found["answer"] == REFUSAL_MESSAGE
+    assert r_restricted["sources"] == []
+    assert r_not_found["sources"] == []
+
+    # 2. Analytics: unauthorized table/column vs permitted table matching 0 rows -> identical reply
+    with pytest.raises(AnalyticsNotFoundError):
+        validate_and_execute_spec(
+            AnalyticsQuerySpec(
+                table="hr_employees",
+                filters=[FilterSpec(column="department", op="==", value="NonExistentDepartment999")],
+                metric="count",
+            ),
+            role="hr",
+        )
+    a_restricted = api_client.post(
+        "/chat",
+        headers=tony_headers,
+        json={"message": "How many employees are in Sales?"},
+    ).json()
+    a_not_found = api_client.post(
+        "/chat",
+        headers=natasha_headers,
+        json={"message": "How many employees are in HR in Lucknow?"},
+    ).json()
+    assert a_restricted["answer"] == REFUSAL_MESSAGE
+    assert a_not_found["answer"] == REFUSAL_MESSAGE
+    assert a_restricted["sources"] == []
+    assert a_not_found["sources"] == []
+
+    # 3. Upload-explain: restricted upload in HR vs no uploads at all -> identical reply
+    try:
+        up = api_client.post(
+            "/documents/upload",
+            headers=natasha_headers,
+            files={"file": ("hr_orion_brief.md", b"# Project Orion\nOrion launches in Q4.\n", "text/markdown")},
+            data={"department": "hr"},
+        )
+        assert up.status_code == 200
+
+        u_restricted = api_client.post(
+            "/chat",
+            headers=tony_headers,
+            json={"message": "explain the uploaded document"},
+        ).json()
+        assert u_restricted["answer"] == REFUSAL_MESSAGE
+        assert u_restricted["sources"] == []
+
+        # 4. Real-LLM mode: no c_level existence oracle between restricted HR doc and non-existent project,
+        #    and LLM "not found in context" variants normalize to exact REFUSAL_MESSAGE.
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_test_placeholder_key_for_unit_test_123456")
+        get_settings.cache_clear()
+        monkeypatch.setattr(
+            "app.rag._call_active_llm",
+            lambda _msgs: "The provided context documents do not contain information about that.",
+        )
+
+        llm_restricted = api_client.post(
+            "/chat",
+            headers=tony_headers,
+            json={"message": "What is the launch date of Project Orion?"},
+        ).json()
+        llm_not_found = api_client.post(
+            "/chat",
+            headers=tony_headers,
+            json={"message": "What is the launch date of Project Zephyr?"},
+        ).json()
+        assert llm_restricted["answer"] == REFUSAL_MESSAGE
+        assert llm_not_found["answer"] == REFUSAL_MESSAGE
+        assert llm_restricted["sources"] == []
+        assert llm_not_found["sources"] == []
+        assert normalize_refusal_reply("I couldn't find any details in the provided context.") == REFUSAL_MESSAGE
+    finally:
+        test_qdrant_client.delete(
+            collection_name=get_settings().qdrant_collection,
+            points_selector=FilterSelector(
+                filter=Filter(must=[FieldCondition(key="is_upload", match=MatchValue(value=True))])
+            ),
+        )
+        reset_sparse_index()

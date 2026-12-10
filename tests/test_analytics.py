@@ -24,6 +24,11 @@ def test_router_distinguishes_analytics_vs_rag() -> None:
     assert route_query("What is the total marketing spend in Q4?") == "analytics"
     assert route_query("Which employee has employee_id FINEMP1012?") == "rag"
     assert route_query("What is FinSolve's Git branching strategy?") == "rag"
+    # Bug B: "how many" / "total" alone without a table or column must stay on RAG
+    assert route_query("How many days of casual leave are provided in the handbook?") == "rag"
+    assert route_query("How many enterprise contracts did ABM secure?") == "rag"
+    assert route_query("What was the total 2024 marketing budget?") == "rag"
+    assert route_query("What is the total vendor_costs_musd across Q1 2024 and Q2 2024?") == "analytics"
 
 
 def test_permitted_hr_and_finance_aggregations(api_client: TestClient) -> None:
@@ -117,3 +122,101 @@ def test_injected_specs_rejected() -> None:
             metric="sum",
             target_column="__import__('os').system('ls')",
         )
+
+
+def test_quarter_filter_normalization() -> None:
+    ans_q2, cite_q2 = validate_and_execute_spec(
+        AnalyticsQuerySpec(
+            table="marketing_quarterly",
+            filters=[FilterSpec(column="quarter", op="==", value="Q2 2024")],
+            metric="sum",
+            target_column="marketing_spend_musd",
+        ),
+        role="marketing",
+    )
+    assert "2.50" in ans_q2
+    assert cite_q2.department == "marketing"
+
+    ans_all, _ = validate_and_execute_spec(
+        AnalyticsQuerySpec(
+            table="finance_quarterly",
+            filters=[
+                FilterSpec(
+                    column="quarter",
+                    op="in",
+                    value=["Q1 2024", "Q2 2024", "Q3 2024", "Q4 2024"],
+                )
+            ],
+            metric="sum",
+            target_column="net_income_musd",
+        ),
+        role="finance",
+    )
+    assert "1,150.00" in ans_all
+
+
+def test_analytics_falls_back_to_rag_on_access_not_found_or_count_one(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.config import get_settings
+
+    # 1. AnalyticsAccessError on a general-handbook question falls back to RAG instead of refusing
+    alex_tok = login_token(api_client, "Alex", "generalpass")
+    monkeypatch.setattr(
+        "app.graph_flow.parse_analytics_spec_deterministic",
+        lambda _q, _r: AnalyticsQuerySpec(
+            table="hr_employees",
+            metric="count",
+            target_column="leave_balance",
+        ),
+    )
+    r_access_fb = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {alex_tok}"},
+        json={"message": "Count the statutory maternity leave and sick leave entitlement in the employee handbook?"},
+    )
+    assert r_access_fb.status_code == 200
+    assert "26 weeks" in r_access_fb.json()["answer"]
+    assert any(s["source_file"] == "employee_handbook.md" for s in r_access_fb.json()["sources"])
+
+    # 2. AnalyticsNotFoundError (0 rows) falls back to RAG
+    sam_tok = login_token(api_client, "Sam", "financepass")
+    monkeypatch.setattr(
+        "app.graph_flow.parse_analytics_spec_deterministic",
+        lambda _q, _r: AnalyticsQuerySpec(
+            table="finance_quarterly",
+            filters=[FilterSpec(column="quarter", op="==", value="Q9")],
+            metric="sum",
+            target_column="net_income_musd",
+        ),
+    )
+    r_notfound_fb = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {sam_tok}"},
+        json={"message": "Sum FinSolve's Q1 2024 revenue and operating income?"},
+    )
+    assert r_notfound_fb.status_code == 200
+    assert "$2.1 billion" in r_notfound_fb.json()["answer"]
+    assert any(s["source_file"] == "quarterly_financial_report.md" for s in r_notfound_fb.json()["sources"])
+
+    # 3. Trivial count == 1 falls back to RAG instead of returning "count = 1"
+    bruce_tok = login_token(api_client, "Bruce", "securepass")
+    monkeypatch.setattr(
+        "app.graph_flow.parse_analytics_spec_deterministic",
+        lambda _q, _r: AnalyticsQuerySpec(
+            table="marketing_quarterly",
+            filters=[FilterSpec(column="quarter", op="==", value="Q2 2024")],
+            metric="count",
+            target_column="customer_acquisition_target",
+        ),
+    )
+    r_count1_fb = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {bruce_tok}"},
+        json={"message": "Count the Q2 2024 customer acquisition target and actuals in marketing_report_q2_2024?"},
+    )
+    assert r_count1_fb.status_code == 200
+    assert "count = 1" not in r_count1_fb.json()["answer"]
+    assert any("marketing_report_q2_2024" in s["source_file"] for s in r_count1_fb.json()["sources"])
+    get_settings.cache_clear()

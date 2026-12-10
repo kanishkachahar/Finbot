@@ -6,8 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
-from app.rag import REFUSAL_MESSAGE
+from app.rag import REFUSAL_MESSAGE, get_min_similarity_score
 from app.router import is_enterprise_domain_query, is_greeting_or_chitchat
+from app.schemas import RetrievedChunk
 from tests.conftest import login_token
 
 
@@ -132,3 +133,98 @@ def test_conversational_output_filter_blocks_leaked_filename(
     assert resp.status_code == 200
     assert resp.json()["answer"] == REFUSAL_MESSAGE
     assert resp.json()["sources"] == []
+
+
+def test_bug_a_per_mode_rag_gate_passes_grounded_chunks_and_preserves_cross_role_probe(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert get_min_similarity_score("hybrid_rerank") < get_min_similarity_score("hybrid")
+    assert get_min_similarity_score("hybrid_rerank") < get_min_similarity_score("dense")
+
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("RETRIEVAL_MODE", "hybrid_rerank")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_placeholder_key_for_unit_test_123456")
+    get_settings.cache_clear()
+
+    seen_prompts: list[str] = []
+
+    def _fake_llm(messages: list[dict[str, str]]) -> str:
+        seen_prompts.append(messages[-1]["content"])
+        if "Context Documents:" in messages[-1]["content"]:
+            return "Grounded reply from context: 3,000 limit applies."
+        return "General conversational reply without docs."
+
+    monkeypatch.setattr("app.rag._call_active_llm", _fake_llm)
+
+    def _fake_retrieve(query: str, role: str, top_k=None, client=None, retrieval_mode=None):
+        if "nightly hotel limit" in query:
+            return [
+                RetrievedChunk(
+                    text="[employee_handbook.md | Reimbursement] Hotel stay up to 3,000/night.",
+                    department="general",
+                    source_file="employee_handbook.md",
+                    section="Reimbursement",
+                    score=0.25,
+                    allowed_roles=["general", "marketing", "engineering", "finance", "hr", "c_level"],
+                )
+            ]
+        if "network cipher standard" in query:
+            if role == "c_level":
+                return [
+                    RetrievedChunk(
+                        text="[engineering_master_doc.md | Security] Uses TLS 1.3 and AES-256.",
+                        department="engineering",
+                        source_file="engineering_master_doc.md",
+                        section="Security",
+                        score=0.26,
+                        allowed_roles=["engineering", "c_level"],
+                    )
+                ]
+            return [
+                RetrievedChunk(
+                    text="[employee_handbook.md | Intro] Welcome.",
+                    department="general",
+                    source_file="employee_handbook.md",
+                    section="Intro",
+                    score=0.05,
+                    allowed_roles=["general", "hr", "c_level"],
+                )
+            ]
+        return []
+
+    monkeypatch.setattr("app.rag.retrieve_chunks", _fake_retrieve)
+
+    mkt_tok = login_token(api_client, "Bruce", "securepass")
+    hr_tok = login_token(api_client, "Natasha", "hrpass123")
+
+    # 1. Valid paraphrased query (no enterprise keyword, score 0.25 >= 0.15) MUST get grounded Context Documents
+    r_ok = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {mkt_tok}"},
+        json={"message": "What is the nightly hotel limit for trips?"},
+    )
+    assert r_ok.status_code == 200
+    assert "3,000" in r_ok.json()["answer"]
+    assert len(r_ok.json()["sources"]) == 1
+    assert "Context Documents:" in seen_prompts[-1]
+
+    # 2. Cross-role query without domain keywords is STILL blocked by c_level probe (zero leak)
+    r_denied = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {hr_tok}"},
+        json={"message": "What network cipher standard is used?"},
+    )
+    assert r_denied.status_code == 200
+    assert r_denied.json()["answer"] == REFUSAL_MESSAGE
+    assert r_denied.json()["sources"] == []
+
+    # 3. Genuine non-enterprise question still routes to general conversation
+    r_chat = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {hr_tok}"},
+        json={"message": "What is the capital of France?"},
+    )
+    assert r_chat.status_code == 200
+    assert r_chat.json()["answer"] == "General conversational reply without docs."
+    assert r_chat.json()["sources"] == []

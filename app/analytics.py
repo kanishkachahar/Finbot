@@ -30,6 +30,10 @@ class AnalyticsValidationError(ValueError):
     """Raised when a query spec fails column, operator, or injection validation."""
 
 
+class AnalyticsNotFoundError(AnalyticsValidationError):
+    """Raised when a permitted analytics query matches zero records."""
+
+
 class FilterSpec(BaseModel):
     """Single validated dataframe filter predicate."""
 
@@ -231,6 +235,17 @@ def load_analytics_tables(data_dir_str: str | None = None) -> Dict[str, TableSch
     return tables
 
 
+def _normalize_quarter_value(value: Any) -> Any:
+    """Normalize quarter expressions like 'Q2 2024' or '2024-Q2' to stored 'Q1'..'Q4'."""
+    if isinstance(value, list):
+        return [_normalize_quarter_value(item) for item in value]
+    if isinstance(value, str):
+        m = re.search(r"\b(q[1-4])\b", value.strip(), re.I)
+        if m:
+            return m.group(1).upper()
+    return value
+
+
 def validate_and_execute_spec(spec: AnalyticsQuerySpec, role: str) -> Tuple[str, SourceCitation]:
     """
     Validate spec against table/column whitelists and RBAC rules, then execute via pandas.
@@ -273,40 +288,36 @@ def validate_and_execute_spec(spec: AnalyticsQuerySpec, role: str) -> Tuple[str,
     df = schema.df.copy()
     for f in spec.filters:
         series = df[f.column]
+        filter_val = _normalize_quarter_value(f.value) if f.column == "quarter" else f.value
         if f.op == "==":
             if pd.api.types.is_string_dtype(series):
-                df = df[series.astype(str).str.lower() == str(f.value).lower()]
+                df = df[series.astype(str).str.lower() == str(filter_val).lower()]
             else:
-                df = df[series == f.value]
+                df = df[series == filter_val]
         elif f.op == "!=":
             if pd.api.types.is_string_dtype(series):
-                df = df[series.astype(str).str.lower() != str(f.value).lower()]
+                df = df[series.astype(str).str.lower() != str(filter_val).lower()]
             else:
-                df = df[series != f.value]
+                df = df[series != filter_val]
         elif f.op == ">":
-            df = df[series > f.value]
+            df = df[series > filter_val]
         elif f.op == ">=":
-            df = df[series >= f.value]
+            df = df[series >= filter_val]
         elif f.op == "<":
-            df = df[series < f.value]
+            df = df[series < filter_val]
         elif f.op == "<=":
-            df = df[series <= f.value]
+            df = df[series <= filter_val]
         elif f.op == "contains":
-            df = df[series.astype(str).str.contains(str(f.value), case=False, na=False, regex=False)]
+            df = df[series.astype(str).str.contains(str(filter_val), case=False, na=False, regex=False)]
         elif f.op == "in":
-            vals = f.value if isinstance(f.value, list) else [f.value]
+            vals = filter_val if isinstance(filter_val, list) else [filter_val]
             lowered = {str(v).lower() for v in vals}
             df = df[series.astype(str).str.lower().isin(lowered)]
 
     if df.empty:
-        answer = f"No matching records found in `{schema.source_file}` for those filters."
-        citation = SourceCitation(
-            department=schema.department,
-            source_file=schema.source_file,
-            section=schema.section,
-            score=1.0,
+        raise AnalyticsNotFoundError(
+            f"No matching records found in '{schema.source_file}' for the requested filters."
         )
-        return answer, citation
 
     # 4. Safe aggregation
     if spec.group_by:
@@ -377,8 +388,13 @@ def parse_analytics_spec_deterministic(query: str, role: str) -> Optional[Analyt
         else:
             is_fin_query = True
 
-    quarter_match = re.search(r"\b(q[1-4])\b", q)
-    quarter_filters = [FilterSpec(column="quarter", op="==", value=quarter_match.group(1).upper())] if quarter_match else []
+    found_quarters = list(dict.fromkeys(q_tok.upper() for q_tok in re.findall(r"\b(q[1-4])\b", q)))
+    if len(found_quarters) == 1:
+        quarter_filters = [FilterSpec(column="quarter", op="==", value=found_quarters[0])]
+    elif 1 < len(found_quarters) < 4:
+        quarter_filters = [FilterSpec(column="quarter", op="in", value=found_quarters)]
+    else:
+        quarter_filters = []
 
     if is_hr_query:
         filters: List[FilterSpec] = []
@@ -491,7 +507,7 @@ def parse_analytics_spec_with_llm(
         "Convert the user's numeric/aggregation question into a JSON object matching ONLY these keys:\n"
         '{"table": str, "filters": [{"column": str, "op": "==|!=|>|>=|<|<=|contains|in", "value": any}], '
         '"group_by": str|null, "metric": "count|sum|mean|min|max", "target_column": str|null}\n'
-        "Available tables:\n"
+        "Available tables (quarter values are stored as 'Q1', 'Q2', 'Q3', 'Q4'):\n"
         + "\n".join(schema_lines)
         + f"\nUser Question: {query}\nReturn ONLY valid JSON."
     )

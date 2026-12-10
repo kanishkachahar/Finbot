@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.analytics import (
     AnalyticsAccessError,
+    AnalyticsNotFoundError,
     AnalyticsValidationError,
     parse_analytics_spec_deterministic,
     parse_analytics_spec_with_llm,
@@ -178,19 +179,20 @@ def _run_rag_tool(
         chunks = rag_mod.retrieve_chunks(search_query, role=role, top_k=top_k, client=client)
         chunks = [c for c in chunks if c.department in allowed_set and role in c.allowed_roles]
 
-    has_upload_hit = any(c.is_upload and c.score >= settings.min_similarity_score for c in chunks)
-    if (
-        provider != "extractive"
-        and not is_enterprise_domain_query(query)
-        and not has_upload_hit
-    ):
-        if not chunks or chunks[0].score < rag_mod._CONVERSATIONAL_HIGH_CONFIDENCE_RAG_SCORE:
+    mode = settings.retrieval_mode.strip().lower()
+    mode_min_score = rag_mod.get_min_similarity_score(mode)
+    upload_min_score = min(mode_min_score, 0.22)
+    has_upload_hit = any(c.is_upload and c.score >= upload_min_score for c in chunks)
+    top_passes_gate = bool(chunks) and (chunks[0].score >= mode_min_score or has_upload_hit)
+
+    if not top_passes_gate:
+        if provider != "extractive" and not is_enterprise_domain_query(query):
             if role != "c_level":
                 cross_chunks = rag_mod.retrieve_chunks(search_query, role="c_level", top_k=1, client=client)
                 cross_threshold = (
-                    0.35
+                    upload_min_score
                     if (cross_chunks and cross_chunks[0].is_upload)
-                    else rag_mod._CONVERSATIONAL_HIGH_CONFIDENCE_RAG_SCORE
+                    else rag_mod.get_cross_role_probe_score(mode)
                 )
                 if (
                     cross_chunks
@@ -219,7 +221,6 @@ def _run_rag_tool(
                 "record_history": True,
             }
 
-    if not chunks or chunks[0].score < settings.min_similarity_score:
         return {
             "raw_answer": rag_mod.REFUSAL_MESSAGE,
             "raw_citations": [],
@@ -313,21 +314,22 @@ def tools_node(state: FinBotGraphState, config: RunnableConfig) -> FinBotGraphSt
         if spec is not None:
             try:
                 ans_text, citation = validate_and_execute_spec(spec, verified_role)
-                return {
-                    "raw_answer": ans_text,
-                    "raw_citations": [citation],
-                    "retrieved_chunks": [],
-                    "status": "allowed_analytics",
-                    "record_history": True,
-                }
-            except (AnalyticsAccessError, AnalyticsValidationError):
-                return {
-                    "raw_answer": rag_mod.REFUSAL_MESSAGE,
-                    "raw_citations": [],
-                    "retrieved_chunks": [],
-                    "status": "denied_analytics",
-                    "record_history": False,
-                }
+                is_trivial_count_one = (
+                    not spec.group_by
+                    and spec.metric == "count"
+                    and "**count = 1**" in ans_text
+                )
+                if not is_trivial_count_one:
+                    return {
+                        "raw_answer": ans_text,
+                        "raw_citations": [citation],
+                        "retrieved_chunks": [],
+                        "status": "allowed_analytics",
+                        "record_history": True,
+                    }
+            except (AnalyticsAccessError, AnalyticsValidationError, AnalyticsNotFoundError):
+                # Fall back to RBAC-filtered RAG instead of refusing outright
+                pass
 
     return _run_rag_tool(
         username=username,
