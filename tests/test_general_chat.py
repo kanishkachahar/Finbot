@@ -250,3 +250,39 @@ def test_min_similarity_score_optional_override(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(ValueError):
         Settings(min_similarity_score=1.5)
     get_settings.cache_clear()
+
+
+def test_none_or_empty_llm_content_returns_refusal_and_missing_key_returns_503(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.rag as rag_mod
+
+    for fake_content in (None, "", "   "):
+        monkeypatch.setattr(
+            rag_mod,
+            "post_json_with_retry",
+            lambda *_args, _c=fake_content, **_kwargs: {"choices": [{"message": {"content": _c}}]},
+        )
+        reply = rag_mod._call_openai_compatible(
+            [{"role": "user", "content": "hi"}],
+            base_url="https://example.invalid/v1",
+            api_key="gsk_dummy",
+            model="test-model",
+        )
+        assert reply == REFUSAL_MESSAGE
+
+    # Missing provider API key returns HTTP 503 with clear message instead of 500
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    get_settings.cache_clear()
+
+    tok = login_token(api_client, "Tony", "password123")
+    resp = api_client.post(
+        "/chat",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"message": "What is FinSolve's microservices architecture?"},
+    )
+    assert resp.status_code == 503
+    assert "api key" in resp.json()["detail"].lower()
+    get_settings.cache_clear()

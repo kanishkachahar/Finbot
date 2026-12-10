@@ -29,6 +29,10 @@ logger = logging.getLogger("finbot.rag")
 
 REFUSAL_MESSAGE = "I don't have enough information in the documents available to your role."
 
+
+class LLMConfigurationError(RuntimeError):
+    """Raised when an external LLM provider is misconfigured (e.g. missing API key)."""
+
 _NOT_FOUND_REPLY_RE = re.compile(
     r"^(?:"
     r"(?:i'?m\s+)?sorry,?\s+"
@@ -598,7 +602,8 @@ def _call_ollama(messages: List[Dict[str, str]]) -> str:
         resp = http.post(url, json=payload)
         resp.raise_for_status()
         data = resp.json()
-    return str(data.get("message", {}).get("content", "")).strip() or REFUSAL_MESSAGE
+    raw_content = (data.get("message") or {}).get("content")
+    return (str(raw_content).strip() if raw_content is not None else "") or REFUSAL_MESSAGE
 
 
 def post_json_with_retry(
@@ -649,7 +654,7 @@ def _call_openai_compatible(
 ) -> str:
     settings = get_settings()
     if not api_key:
-        raise RuntimeError(f"Missing API key for model '{model}'")
+        raise LLMConfigurationError(f"Missing API key for model '{model}'")
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload: Dict[str, Any] = {
@@ -664,7 +669,8 @@ def _call_openai_compatible(
     choices = data.get("choices", [])
     if not choices:
         return REFUSAL_MESSAGE
-    return str(choices[0]["message"]["content"]).strip() or REFUSAL_MESSAGE
+    raw_content = (choices[0].get("message") or {}).get("content")
+    return (str(raw_content).strip() if raw_content is not None else "") or REFUSAL_MESSAGE
 
 
 def _extractive_synthesize(query: str, chunks: List[RetrievedChunk]) -> str:
@@ -769,7 +775,7 @@ def generate_grounded_answer(
     )
 
     if provider in {"ollama", "groq", "openai"}:
-        return normalize_refusal_reply(_call_active_llm(messages))
+        return normalize_refusal_reply(_call_active_llm(messages) or "")
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")
 
 
@@ -801,7 +807,7 @@ def generate_conversational_answer(
     for turn in history[-8:]:
         messages.append({"role": turn["role"], "content": turn["content"]})
     messages.append({"role": "user", "content": query})
-    return normalize_refusal_reply(_call_active_llm(messages))
+    return normalize_refusal_reply(_call_active_llm(messages) or "")
 
 
 def _handle_conversational_turn(

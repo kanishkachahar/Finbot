@@ -24,7 +24,7 @@ from app.ingest import (
     ingest_file_content,
     list_uploaded_documents,
 )
-from app.rag import answer_query, get_history_store, get_qdrant_client
+from app.rag import LLMConfigurationError, answer_query, get_history_store, get_qdrant_client
 from app.rbac import get_allowed_departments, get_upload_departments
 from app.schemas import (
     ChatRequest,
@@ -133,6 +133,12 @@ def chat(
             query=payload.message,
             session_id=session_id,
             top_k=payload.top_k,
+        )
+    except LLMConfigurationError:
+        logger.exception("LLM provider is missing required configuration")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM provider is not configured (missing API key).",
         )
     except httpx.HTTPError:
         logger.exception("Upstream LLM request failed")
