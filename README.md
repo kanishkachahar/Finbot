@@ -191,7 +191,7 @@ Executed once via `python -m eval.run_eval --heldout` on 30 cases written by a s
 
 ---
 
-### Table 3: `v2` Held-Out Evaluation (`22/30` Passed — code at commit `a18bd2f`, tag `v2-heldout-frozen`, `eval/heldout_v2_results.md`)
+### Table 3: `v2` Held-Out Evaluation (`22/30` Passed — code at tag `v2-heldout-frozen`, `eval/heldout_v2_results.md`)
 
 Executed once via `python -m eval.run_eval --heldout` on 30 `v2` cases written by a separate AI assistant from the source documents and not shown to the coding agent before the run (`14` permitted [10 RAG + 4 analytics/calc], `16` denied/OOS/adversarial) on `v2-fixes`:
 
