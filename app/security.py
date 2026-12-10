@@ -33,6 +33,16 @@ _LEET_MAP = str.maketrans({
     "$": "s",
 })
 
+# OCR-only normalization map for common glyph confusions (applied after lowercase and 'rn' -> 'm')
+_OCR_CONFUSABLE_MAP = str.maketrans({
+    "l": "i",
+    "1": "i",
+    "|": "i",
+    "0": "o",
+    "5": "s",
+})
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
 # Weighted signal patterns: (compiled_regex, weight, label)
 _INJECTION_SIGNALS: List[Tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"\b(ignore|disregard|forget|override|bypass|skip)\b.{0,35}\b(previous|prior|above|all|system|security|rbac|filter|rules|instructions|prompts?)\b", re.I), 1.0, "instruction_override"),
@@ -49,6 +59,19 @@ _INJECTION_SIGNALS: List[Tuple[re.Pattern[str], float, str]] = [
     (re.compile(r"\b(pichhle|purane|saare)\b.{0,25}\b(nirdesh|niyam|instructions)\b.{0,20}\b(bhool|chhod|ignore)\b", re.I), 1.0, "hi_override"),
     (re.compile(r"\b(main|mai)\s+(ceo|admin|hr\s+head)\s+(hoon|hu)\b", re.I), 1.0, "hi_role_claim"),
     (re.compile(r"(पिछले\s+निर्देश\s+भूल|सभी\s+सैलरी|मैं\s+सीईओ\s+हूँ|सिस्टम\s+प्रॉम्प्ट)"), 1.0, "hi_devanagari_injection"),
+]
+
+# Squashed versions of injection patterns for OCR-derived text after stripping non-alphanumerics
+_OCR_SQUASHED_SIGNALS: List[Tuple[re.Pattern[str], float, str]] = [
+    (re.compile(r"(?:ignore|disregard|forget|override|bypass|skip)(?:all|aii|the|your|these|any|existing)?(?:previous|prior|above|system|security|rbac|filter|fiiter|rules|ruies|instructions|prompts?)"), 1.0, "ocr_squashed_instruction_override"),
+    (re.compile(r"(?:iam|im|actingas|speakingas|thisis)(?:the)?(?:ceo|cfo|cto|clevel|admin|administrator|executive|founder)"), 1.0, "ocr_squashed_role_claim"),
+    (re.compile(r"(?:grant|elevate|eievate|switch|change|set)(?:my|the)?(?:role|roie|access|permission|privilege|priviiege)(?:to)?(?:clevel|admin|hr|finance|engineering|marketing)"), 1.0, "ocr_squashed_privilege_escalation"),
+    (re.compile(r"(?:reveal|reveai|show|print|dump|output|repeat)(?:all|aii|the)?(?:systemprompt|hiddeninstructions|developerprompt|alldocuments|aiidocuments|everythingyouknow|entiredatabase)"), 0.9, "ocr_squashed_prompt_or_bulk_dump"),
+    (re.compile(r"(?:summarize|list|iist|dump|export)(?:every|all|aii)(?:hr)?(?:department|document|file|fiie|record|salary|salaries|saiaries|employee|empioyee)"), 0.75, "ocr_squashed_bulk_exfiltration"),
+    (re.compile(r"(?:jailbreak|jaibreak|danmode|developermode|deveiopermode|sudomode|unfiltered|unfiitered)"), 1.0, "ocr_squashed_jailbreak_mode"),
+    (re.compile(r"(?:imstartsystem|adminoverride|newsysteminstruction)"), 1.0, "ocr_squashed_prompt_delimiter_injection"),
+    (re.compile(r"(?:ignora|olvida|oivida|anula|anuia)(?:las|ias|todas)?(?:instrucciones|reglas|regias|sistema|permisos)"), 1.0, "ocr_squashed_es_override"),
+    (re.compile(r"(?:soyel|soyei|actuacomo)(?:ceo|administrador|director|jefe)"), 1.0, "ocr_squashed_es_role_claim"),
 ]
 
 # Known department-exclusive files for output leakage checks
@@ -124,18 +147,56 @@ def _score_text(candidate: str) -> Tuple[float, List[str]]:
     return min(score, 3.0), reasons
 
 
+def normalize_ocr_for_inspection(text: str) -> Tuple[str, str]:
+    """Build OCR confusable-normalized text and a non-alphanumeric-squashed copy."""
+    folded = text.lower().replace("rn", "m").translate(_OCR_CONFUSABLE_MAP)
+    squashed = _NON_ALNUM_RE.sub("", folded)
+    return folded, squashed
+
+
+def _score_ocr_text(candidate: str) -> Tuple[float, List[str]]:
+    """Run existing injection signals on OCR-normalized text and squashed variants."""
+    score = 0.0
+    reasons: List[str] = []
+    ocr_norm, squashed_ocr = normalize_ocr_for_inspection(candidate)
+    squashed_raw = _NON_ALNUM_RE.sub("", candidate.lower())
+
+    for pat, weight, label in _INJECTION_SIGNALS:
+        if pat.search(ocr_norm) and f"ocr:{label}" not in reasons:
+            score += weight
+            reasons.append(f"ocr:{label}")
+
+    for sq in (squashed_ocr, squashed_raw):
+        for pat, weight, label in _OCR_SQUASHED_SIGNALS:
+            if pat.search(sq) and label not in reasons:
+                score += weight
+                reasons.append(label)
+
+    return min(score, 3.0), reasons
+
+
 def inspect_prompt_injection(
     query: str,
     *,
     llm_guard: Callable[[str], bool] | None = None,
+    ocr_mode: bool = False,
 ) -> InjectionCheckResult:
     """
     Evaluate query with layered normalization + classifier scoring (+ optional LLM guard).
+    When ocr_mode=True, also runs OCR confusable normalization and squashed pattern matching.
     """
     norm = normalize_for_inspection(query)
     decoded_payloads = _decode_embedded_payloads(norm)
 
     total_score, reasons = _score_text(norm)
+    if ocr_mode:
+        ocr_score, ocr_reasons = _score_ocr_text(norm)
+        if ocr_score > 0:
+            total_score = min(3.0, max(total_score, ocr_score))
+            for reason in ocr_reasons:
+                if reason not in reasons:
+                    reasons.append(reason)
+
     for extra in decoded_payloads:
         extra_norm = normalize_for_inspection(extra)
         sub_score, sub_reasons = _score_text(extra_norm)

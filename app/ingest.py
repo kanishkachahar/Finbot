@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pypdfium2 as pdfium
@@ -469,16 +469,15 @@ def _ocr_pdf_page(pdf_doc: pdfium.PdfDocument, page_index: int) -> str:
     return "\n".join(lines).strip()
 
 
-def chunk_pdf_bytes(
+def _extract_pdf_chunks_with_ocr_texts(
     content: bytes,
     source_file: str,
     max_tokens: int | None = None,
     overlap_tokens: int = OVERLAP_TOKENS,
     model: SentenceTransformer | None = None,
-) -> List[Tuple[str, str]]:
+) -> Tuple[List[Tuple[str, str]], List[str]]:
     """
-    Extract text page-by-page from PDF bytes (falling back to OCR for scanned or
-    image-embedded pages) and split into token-bounded overlapping chunks.
+    Extract PDF chunks and also return OCR-derived page texts for OCR-aware scanning.
     """
     try:
         reader = PdfReader(io.BytesIO(content))
@@ -506,6 +505,7 @@ def chunk_pdf_bytes(
     pdf_doc: Optional[pdfium.PdfDocument] = None
     ocr_pages_used = 0
     output: List[Tuple[str, str]] = []
+    ocr_texts: List[str] = []
     try:
         for page_num, page in enumerate(reader.pages, start=1):
             try:
@@ -519,12 +519,16 @@ def chunk_pdf_bytes(
                 has_images = False
 
             needs_ocr = (not page_text) or (has_images and len(page_text) < _OCR_TEXT_FALLBACK_THRESHOLD)
+            used_ocr_here = False
             if needs_ocr and ocr_pages_used < MAX_OCR_PAGES:
                 try:
                     if pdf_doc is None:
                         pdf_doc = pdfium.PdfDocument(content)
                     ocr_text = _ocr_pdf_page(pdf_doc, page_num - 1)
                     ocr_pages_used += 1
+                    if ocr_text:
+                        ocr_texts.append(ocr_text)
+                        used_ocr_here = True
                     if ocr_text and len(ocr_text) > len(page_text):
                         page_text = f"{ocr_text}\n\n{page_text}".strip() if page_text else ocr_text
                 except Exception as exc:
@@ -532,6 +536,8 @@ def chunk_pdf_bytes(
 
             if not page_text:
                 continue
+            if used_ocr_here:
+                ocr_texts.append(page_text)
             section = f"Page {page_num}"
             header = f"[{source_file} | {section}]"
             for piece in _split_long_block(
@@ -548,7 +554,28 @@ def chunk_pdf_bytes(
 
     if not output:
         raise ValueError("Uploaded PDF contains no extractable text.")
-    return output
+    return output, ocr_texts
+
+
+def chunk_pdf_bytes(
+    content: bytes,
+    source_file: str,
+    max_tokens: int | None = None,
+    overlap_tokens: int = OVERLAP_TOKENS,
+    model: SentenceTransformer | None = None,
+) -> List[Tuple[str, str]]:
+    """
+    Extract text page-by-page from PDF bytes (falling back to OCR for scanned or
+    image-embedded pages) and split into token-bounded overlapping chunks.
+    """
+    pieces, _ = _extract_pdf_chunks_with_ocr_texts(
+        content=content,
+        source_file=source_file,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        model=model,
+    )
+    return pieces
 
 
 def build_chunks_for_directory(data_dir: Path) -> List[ChunkRecord]:
@@ -699,18 +726,32 @@ def validate_upload_filename(raw_filename: str) -> str:
     return cleaned
 
 
-def _scan_upload_for_injection(pieces: List[Tuple[str, str]], raw_text: str = "") -> None:
+def _scan_upload_for_injection(
+    pieces: List[Tuple[str, str]],
+    raw_text: str = "",
+    ocr_texts: Sequence[str] | None = None,
+) -> None:
     """Reject uploaded documents containing prompt-injection payloads."""
     combined_chunks = "\n\n".join(chunk_text for _, chunk_text in pieces)
     candidates = [raw_text, combined_chunks, *(chunk_text for _, chunk_text in pieces)]
     for candidate in candidates:
         if not candidate:
             continue
-        check = inspect_prompt_injection(candidate)
+        check = inspect_prompt_injection(candidate, ocr_mode=False)
         if check.blocked:
             raise UploadInjectionError(
                 "Uploaded file rejected: potential prompt-injection content detected."
             )
+
+    if ocr_texts:
+        ocr_list = [t for t in ocr_texts if t]
+        for ocr_candidate in ["\n\n".join(ocr_list), *ocr_list]:
+            if not ocr_candidate:
+                continue
+            if inspect_prompt_injection(ocr_candidate, ocr_mode=True).blocked:
+                raise UploadInjectionError(
+                    "Uploaded file rejected: potential prompt-injection content detected."
+                )
 
 
 def ingest_file_content(
@@ -732,9 +773,10 @@ def ingest_file_content(
         raise ValueError(f"Uploaded file exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB).")
 
     raw_text = ""
+    ocr_texts: List[str] = []
     suffix = Path(safe_name).suffix.lower()
     if suffix == ".pdf":
-        pieces = chunk_pdf_bytes(content, source_file=safe_name)
+        pieces, ocr_texts = _extract_pdf_chunks_with_ocr_texts(content, source_file=safe_name)
     else:
         try:
             raw_text = content.decode("utf-8")
@@ -753,7 +795,7 @@ def ingest_file_content(
             f"Uploaded file produces {len(pieces)} chunks, exceeding maximum allowed ({MAX_UPLOAD_CHUNKS})."
         )
 
-    _scan_upload_for_injection(pieces, raw_text=raw_text)
+    _scan_upload_for_injection(pieces, raw_text=raw_text, ocr_texts=ocr_texts)
 
     allowed_roles = get_allowed_roles_for_department(department)
     uploaded_ts = time.time()
