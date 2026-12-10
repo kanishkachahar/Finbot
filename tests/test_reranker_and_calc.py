@@ -63,6 +63,15 @@ class TestSafeASTCalculator:
         assert try_calculate_query("What was the Q4 marketing ROI and revenue?") is None
         assert try_calculate_query("Show me confidential HR employee salaries") is None
 
+    def test_rejects_redos_whitespace_payload_quickly(self) -> None:
+        import time
+
+        adversarial = "1+" + " " * 2000 + "!"
+        start = time.perf_counter()
+        assert try_calculate_query(adversarial) is None
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        assert elapsed_ms < 100.0, f"Calculator ReDoS check too slow: {elapsed_ms:.2f}ms"
+
 
 class TestHybridReranker:
     def test_rerank_enforces_rbac_defense_in_depth(self) -> None:

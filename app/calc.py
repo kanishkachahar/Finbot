@@ -11,6 +11,7 @@ from typing import Callable, Optional, Tuple
 from app.schemas import SourceCitation
 
 _MAX_EXPRESSION_LEN = 256
+_MAX_CALC_QUERY_LEN = 200
 _MAX_POW_EXPONENT = 1000.0
 _MAX_POW_BASE = 1e6
 
@@ -167,7 +168,8 @@ _ARITH_PREFIX_RE = re.compile(
     r"^(?:please\s+)?(?:calculate|compute|evaluate|solve|what\s+is)\s+([0-9\(\)\+\-\*/%\.,\$\s]+?)\s*\??$",
     re.I,
 )
-_BARE_EXPR_RE = re.compile(r"^\s*[\(\$\+\-\d\.\s,]+(?:[\+\-\*/%]|\*\*)\s*[\(\$\+\-\d\.\s,\)%]+\s*=?\s*$")
+_BARE_TERM_RE = r"(?:\(\s*)*[\+\-]?\$?\d[\d,]*(?:\.\d+)?%?(?:\s*\))*"
+_BARE_EXPR_RE = re.compile(rf"^{_BARE_TERM_RE}(?:\s*(?:\*\*|//|[\+\-\*/%])\s*{_BARE_TERM_RE})+(?:\s*=)?$")
 
 
 def _fmt(value: float) -> str:
@@ -182,7 +184,9 @@ def try_calculate_query(query: str) -> Optional[Tuple[str, SourceCitation]]:
 
     Returns None for enterprise document or analytics questions that lack explicit operands.
     """
-    text = query.strip()
+    text = re.sub(r"\s+", " ", query).strip()
+    if not text or len(text) > _MAX_CALC_QUERY_LEN:
+        return None
     citation = SourceCitation(
         department="general",
         source_file="deterministic_ast_calculator",
