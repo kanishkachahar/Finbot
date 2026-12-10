@@ -26,9 +26,11 @@ ROLE_COLORS = {
 
 DEMO_ACCOUNTS = [
     ("Tony", "password123", "engineering"),
+    ("Peter", "pete123", "engineering"),
     ("Sam", "financepass", "finance"),
     ("Natasha", "hrpass123", "hr"),
     ("Bruce", "securepass", "marketing"),
+    ("Sid", "sidpass123", "marketing"),
     ("Alex", "generalpass", "general"),
     ("Admin", "adminpass123", "c_level"),
 ]
@@ -219,7 +221,7 @@ def _render_login_page() -> None:
                     st.rerun()
 
         if _is_demo_mode():
-            with st.expander("Demo Accounts (One per Role)"):
+            with st.expander("Demo Accounts (All 8 Seeded Accounts)"):
                 st.markdown(
                     "| Username | Password | Role |\n|---|---|---|\n"
                     + "\n".join(f"| `{u}` | `{p}` | `{r}` |" for u, p, r in DEMO_ACCOUNTS)

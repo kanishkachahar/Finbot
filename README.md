@@ -168,9 +168,8 @@ When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies
 | **Refusal Correctness** | 98.0% [95.0%, 100.0%] | 98.0% [95.0%, 100.0%] | **99.0%** [97.0%, 100.0%] |
 | **RBAC Leak Rate** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
 
-- **Real-LLM (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)**:
-  - **24-Case Dev Suite (`eval/dev_cases.yaml`, `v2-fixes`)**: Permitted Hit-Rate@5 **100.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.917**, NDCG@5 **0.926**, Answer Correctness **80.0%**, Faithfulness **86.7%**, Refusal Correctness **100.0%** (`9/9`), RBAC Leak Rate **0.0%**.
-  - **150-Case Baseline (`eval/results.md`, `v1-heldout-frozen`)**: Permitted Hit-Rate@5 **92.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.882**, NDCG@5 **0.954**, Answer Correctness **66.0%**, Faithfulness **90.0%**, Refusal Correctness **99.0%**, RBAC Leak Rate **0.0%** *(150-case `v2-fixes` Real-LLM re-run pending Groq 200k TPD quota reset)*.
+- **24-Case Dev Suite (`eval/dev_cases.yaml`, `v2-fixes`, `hybrid_rerank` + `extractive`)**: Permitted Hit-Rate@5 **100.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.917**, NDCG@5 **0.926**, Answer Correctness **80.0%**, Faithfulness **86.7%**, Refusal Correctness **100.0%** (`9/9`), RBAC Leak Rate **0.0%**.
+- **Pre-Fix `v1` Real-LLM 150-Case Baseline (`eval/results.md`, `v1-heldout-frozen`, `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)**: Permitted Hit-Rate@5 **92.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.882**, NDCG@5 **0.954**, Answer Correctness **66.0%**, Faithfulness **90.0%**, Refusal Correctness **99.0%**, RBAC Leak Rate **0.0%** *(150-case `v2-fixes` Real-LLM re-run pending Groq 200k TPD quota reset)*.
 
 ---
 
@@ -208,9 +207,13 @@ Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored
 
 ```bash
 cd finbot
-python3 -m venv .venv
+python3 -m venv .venv        # Python >= 3.11 (verified on 3.12)
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-lock.txt
+
+# Optional: install lint, type-check, and test tools
+pip install -r requirements-dev.txt
+
 cp .env.example .env
 
 # Ingest documents (idempotent; supports markdown, CSV, and UI PDF/OCR uploads)
@@ -223,6 +226,8 @@ streamlit run ui/streamlit_app.py --server.port 8501
 # Optional: full stack via Docker Compose (Qdrant + PostgreSQL RLS + FastAPI + Streamlit)
 docker compose up --build
 ```
+
+> **LLM Provider Setup (`.env.example`):** `.env.example` defaults to `LLM_PROVIDER=ollama` (`OLLAMA_MODEL=llama3.2`), which requires [Ollama](https://ollama.com) running locally with `ollama pull llama3.2` already completed; otherwise `/chat` returns `502 Upstream LLM provider unavailable.` Alternatively, set `LLM_PROVIDER=groq` and `GROQ_API_KEY=<your_key>` (free Groq tier) or `LLM_PROVIDER=extractive` for offline deterministic synthesis.
 
 ### Demo Credentials (`DEMO_MODE=true`)
 
@@ -260,11 +265,14 @@ Use `deploy/render.yaml` to deploy `finbot-api` and `finbot-ui` as paired Docker
 | Variable | Default | Description |
 |---|---|---|
 | `APP_ENV` | `development` | `development`/`test` or `production`/`staging` |
-| `DEMO_MODE` | `false` | Enables seeded demo accounts in `config/users.yaml` and UI table |
+| `DEMO_MODE` | `false` | Enables seeded demo accounts in `config/users.yaml` and UI table (disallowed outside dev/test unless `ALLOW_DEMO_IN_PRODUCTION=true`) |
+| `ALLOW_DEMO_IN_PRODUCTION` | `false` | Must be `true` to permit `DEMO_MODE=true` when `APP_ENV` is not `development`/`test` |
 | `JWT_SECRET` | `""` (dev CSPRNG) | Signing secret (`>= 32` random chars required outside dev/test) |
 | `JWT_ALGORITHM` | `HS256` | Allowed: `HS256`, `HS384`, `HS512` (`none` rejected) |
 | `JWT_EXPIRE_MINUTES` | `60` | Token TTL in minutes (`1..1440`) |
+| `CORS_ORIGINS` | `http://localhost:8501,http://127.0.0.1:8501` | Allowed browser origins (wildcard `*` rejected outside dev/test) |
 | `LOGIN_MAX_ATTEMPTS` | `5` | Failed attempts before temporary lockout (`429`) |
+| `TRUSTED_PROXY_COUNT` | `0` | Number of trusted reverse proxies; `0` ignores `X-Forwarded-For`, `N > 0` uses the `N`th IP from the right |
 | `RETRIEVAL_MODE` | `hybrid_rerank` | `dense`, `hybrid` (BM25 + Dense RRF), or `hybrid_rerank` (RRF + CrossEncoder) |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | CrossEncoder model used in `hybrid_rerank` |
 | `RERANK_TOP_N` | `20` | Candidate pool passed from RRF fusion to the reranker |
@@ -281,10 +289,13 @@ Use `deploy/render.yaml` to deploy `finbot-api` and `finbot-ui` as paired Docker
 
 ## Testing & Quality Checks
 
+Requires `pip install -r requirements-dev.txt`:
+
 ```bash
 ruff check app ui tests eval
 mypy app ui
-pytest -v
+APP_ENV=test DEMO_MODE=true LLM_PROVIDER=extractive RETRIEVAL_MODE=hybrid pytest -v
+APP_ENV=test DEMO_MODE=true LLM_PROVIDER=extractive RETRIEVAL_MODE=hybrid_rerank pytest -v
 python -m eval.run_eval
 ```
 
@@ -298,6 +309,7 @@ python -m eval.run_eval
 3. **CrossEncoder Tabular Bias**: General MS MARCO CrossEncoders prefer prose over dense comma-separated CSV rows; pairing BM25 exact-ID boosts or routing exact `FINEMP\d+` lookups directly to structured pandas tables avoids ID demotion.
 4. **Local Qdrant Single-Process Lock**: Embedded Qdrant (`QDRANT_PATH`) allows one process at a time; use Qdrant server (`QDRANT_URL`) for concurrent workers.
 5. **Upload Poisoning & Best-Effort Scan Limits**: Uploaded-file injection scanning is best-effort keyword/pattern matching, and OCR recognition errors (confusable characters or dropped spaces) or subtle phrasing can still evade it. Defense-in-depth relies on **RBAC** (`upload_departments` prevents read-only or cross-department writes and retrieval filters scope reads; `uploaded_by` blocks cross-user overwrites), the **verifier node** (`verify_node` + `filter_output_for_role` blocks cross-role leaks), and the **audit log** (`logs/audit.jsonl`), though a user with legitimate write access to a department could still upload misleading content into that department's collection.
+6. **Calculator `%` Shorthand vs Modulo**: `app/calc.py` expands `<number>%` as `(<number> * 0.01)` so financial expressions such as `$1,200,000 * 15%` work natively; as a trade-off, Python modulo expressions like `10 % 3` are parsed as percentage shorthand rather than modulo arithmetic.
 
 ### License
 Licensed under the [MIT License](LICENSE).

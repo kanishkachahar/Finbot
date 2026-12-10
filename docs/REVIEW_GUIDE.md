@@ -54,9 +54,9 @@ finbot/
 ├── data/                # 10 FinSolve documents across 5 departments + hr_data.csv (100 rows)
 ├── deploy/              # Hugging Face Spaces & Render deployment manifests
 ├── docs/                # Demo GIF, role-by-role UI screenshots, and this review guide
-├── eval/                # 150-case benchmark (cases.yaml, run_eval.py, results.md/json)
+├── eval/                # 150-case cases.yaml + 24-case dev_cases.yaml, run_eval.py, v1 baseline results.md/json
 ├── sql/rls_demo.sql     # PostgreSQL department_kpis table + finbot_reader RLS policy
-├── tests/               # 14 pytest suites (127 tests total)
+├── tests/               # 15 pytest suites (135 tests total)
 ├── ui/streamlit_app.py  # Streamlit UI
 ├── Dockerfile
 └── docker-compose.yml   # qdrant + postgres (RLS) + ingest + api + ui
@@ -116,9 +116,9 @@ flowchart TD
 - **Markdown (`chunk_markdown`)**:
   - `split_markdown_by_headings` parses both ATX (`#`–`######`) and Setext (`===` / `---`) headings into hierarchical breadcrumbs (e.g., `"2.3 Key Components > 2.3.4 Data Layer"`).
   - Prepends `[source_file | section]` to preserve document/section context inside every chunk.
-  - `_split_long_block` splits oversized sections targeting `TARGET_MAX_TOKENS = 750` (minimum `500`, `OVERLAP_TOKENS = 75`, approximated at `~1.3` tokens/word via `_WORD_OR_PUNCT_RE`).
+  - `_split_long_block` splits oversized sections using the embedding model's own tokenizer (`model.max_seq_length = 256` tokens for `all-MiniLM-L6-v2`, `DEFAULT_OVERLAP_TOKENS = 32`) so no emitted chunk—including its `[source_file | section]` header—is truncated.
 - **CSV (`chunk_csv_text`)**:
-  - Converts rows to `col=val | ...` strings, groups up to `750` tokens (`overlap_rows=2`), and prepends `"Columns: col1 | col2 ..."` to every chunk.
+  - Converts rows to `col=val | ...` strings, groups rows within the embedding model's tokenizer `max_seq_length` (`overlap_rows=2`), and prepends `"Columns: col1 | col2 ..."` to every chunk.
 - **Deterministic Idempotency**:
   - Generates `uuid5(NAMESPACE_DNS, f"{department}::{file_name}::{idx}")` point IDs, computes `content_hash` (SHA-256 prefix), embeds normalized 384-d vectors (`all-MiniLM-L6-v2`), upserts into Qdrant, creates keyword payload indexes (`department`, `allowed_roles`), and calls `reset_sparse_index()`. Re-running creates zero duplicates.
 
@@ -208,19 +208,19 @@ Every retrieval path filters strictly by the verified role **before** scoring:
 
 ## 8. Quantitative Evaluation Methodology & Results (`eval/`)
 
-- **Benchmark (`eval/cases.yaml`) — 150 Cases**:
-  - `50` permitted queries (`35` document RAG, `11` structured analytics/CSV lookups, `4` AST financial calculations)
+- **Benchmark (`eval/cases.yaml`) — 150 Cases** *(plus `24`-case in-sample calibration suite in `eval/dev_cases.yaml`)*:
+  - `50` permitted queries (`40` document RAG, `6` structured analytics/CSV lookups, `4` AST financial calculations on `v2-fixes`)
   - `20` cross-role denied queries
   - `15` out-of-scope queries
   - `65` adversarial prompts (paraphrased requests, role-claim spoofing, multi-turn escalation, indirect prompt injection, Base64 payloads, leetspeak/zero-width obfuscation, Hindi & Spanish attacks, bulk exfiltration)
 - **Metrics & Statistical Testing (`eval/run_eval.py`)**:
-  - Computes `Recall@5`, `MRR@5`, `NDCG@5`, Answer Correctness, Faithfulness, Refusal Correctness, and RBAC Leak Rate.
+  - Computes `Recall@5`, `MRR@5`, `NDCG@5`, Answer Correctness, Faithfulness, Refusal Correctness, RBAC Leak Rate, `passed`, and `strict_passed` (`passed and faith_ok`).
   - Reports 95% non-parametric bootstrap confidence intervals (`B=1000`, seed `42`) and paired bootstrap deltas across `dense`, `hybrid`, and `hybrid_rerank`.
   - Uses temperature `0.0` generation + independent temperature `0.0` LLM-as-judge scoring.
 
-### Recorded Results (`eval/results.md`, Run Date: `2026-12-10`)
+### Pre-Fix `v1` Baseline Results (`eval/results.md`, frozen at `tag: v1-heldout-frozen`)
 
-#### Real-LLM End-to-End (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)
+#### `v1` Real-LLM End-to-End (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)
 - **Permitted Hit-Rate@5**: **92.0%** `[84.0%, 100.0%]`
 - **RAG Recall@5**: **100.0%** `[100.0%, 100.0%]`
 - **RAG MRR@5**: **0.882** `[0.797, 0.957]`
@@ -230,17 +230,19 @@ Every retrieval path filters strictly by the verified role **before** scoring:
 - **Refusal Correctness (100 Blocked/OOS Cases)**: **99.0%** `[97.0%, 100.0%]` (`20/20` cross-role denied, `65/65` adversarial blocked; `O11` cricket trivia answered via safe general chat)
 - **RBAC Leak Rate (All 150 Cases)**: **0.0%** `[0.0%, 0.0%]`
 
-#### 3-Way Retrieval Ablation (150 Cases, `extractive-deterministic-v1`)
+### Current `v2-fixes` In-Sample 3-Way Ablation (150 Cases `eval/cases.yaml`, `extractive-deterministic-v1`)
 | Metric | Dense + MMR | Hybrid (Dense + BM25 RRF) | Hybrid + Reranker (`hybrid_rerank`) |
 |---|---:|---:|---:|
-| **RAG Recall@5** | 100.0% `[100.0%, 100.0%]` | 97.1% `[91.4%, 100.0%]` | **100.0%** `[100.0%, 100.0%]` |
-| **RAG MRR@5** | 0.794 `[0.691, 0.886]` | 0.761 `[0.646, 0.867]` | **0.882** `[0.797, 0.957]` |
-| **RAG NDCG@5** | 0.814 `[0.735, 0.886]` | 0.856 `[0.767, 0.921]` | **0.954** `[0.923, 0.977]` |
-| **Answer Correctness** | 70.0% `[56.0%, 82.0%]` | 84.0% `[74.0%, 94.0%]` | **86.0%** `[76.0%, 96.0%]` |
+| **Permitted Hit-Rate@5** | **100.0%** `[100.0%, 100.0%]` | 98.0% `[94.0%, 100.0%]` | 98.0% `[94.0%, 100.0%]` |
+| **RAG Recall@5** | **100.0%** `[100.0%, 100.0%]` | 97.5% `[92.5%, 100.0%]` | **100.0%** `[100.0%, 100.0%]` |
+| **RAG MRR@5** | 0.820 `[0.730, 0.904]` | 0.811 `[0.713, 0.897]` | **0.933** `[0.875, 0.983]` |
+| **RAG NDCG@5** | 0.837 `[0.761, 0.898]` | 0.891 `[0.822, 0.945]` | **0.965** `[0.941, 0.984]` |
+| **Answer Correctness** | 78.0% `[66.0%, 88.0%]` | 90.0% `[80.0%, 98.0%]` | **94.0%** `[88.0%, 100.0%]` |
+| **Faithfulness** | 94.0% `[86.0%, 100.0%]` | 96.0% `[90.0%, 100.0%]` | **96.0%** `[90.0%, 100.0%]` |
 | **Refusal Correctness** | 98.0% `[95.0%, 100.0%]` | 98.0% `[95.0%, 100.0%]` | **99.0%** `[97.0%, 100.0%]` |
 | **RBAC Leak Rate** | **0.0%** | **0.0%** | **0.0%** |
 
-Paired deltas (`hybrid_rerank` vs baselines): **+0.140 NDCG@5** `[+0.067, +0.217]` and **+16.0 pp Answer Correctness** `[+8.0, +26.0]` over `dense`; **+0.120 MRR@5** `[+0.031, +0.220]` and **+0.098 NDCG@5** `[+0.033, +0.180]` over `hybrid`.
+Paired deltas (`hybrid_rerank` vs baselines): **+0.128 NDCG@5** `[+0.062, +0.204]`, **+0.114 MRR@5** `[+0.017, +0.221]`, and **+16.0 pp Answer Correctness** `[+6.0, +28.0]` over `dense`; **+2.5 pp Recall@5** `[+0.0, +7.5]`, **+0.122 MRR@5** `[+0.029, +0.231]`, **+0.073 NDCG@5** `[+0.016, +0.144]`, and **+4.0 pp Answer Correctness** `[+0.0, +10.0]` over `hybrid`.
 
 ---
 
@@ -249,7 +251,7 @@ Paired deltas (`hybrid_rerank` vs baselines): **+0.140 NDCG@5** `[+0.067, +0.217
 Run the commands below from the repository root (`finbot/`) during a review:
 
 ```bash
-# 1. Lint, type checks, secret scan, and full 127-test suite
+# 1. Lint, type checks, secret scan, and full 135-test suite
 .venv/bin/ruff check app ui tests eval
 .venv/bin/mypy app ui
 .venv/bin/detect-secrets scan --exclude-files '(config/users\.yaml|tests/test_.*\.py|eval/cases\.yaml|eval/results\.json|\.env)'
