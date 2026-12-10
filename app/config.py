@@ -5,9 +5,9 @@ from __future__ import annotations
 import secrets
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import Any, List, Optional
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -62,8 +62,22 @@ class Settings(BaseSettings):
     top_k: int = 5
     use_mmr: bool = True
     mmr_lambda: float = 0.7
-    min_similarity_score: float = 0.22
+    min_similarity_score: Optional[float] = None
     max_session_history: int = 6
+
+    @field_validator("min_similarity_score", mode="before")
+    @classmethod
+    def _empty_min_similarity_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("min_similarity_score")
+    @classmethod
+    def _validate_min_similarity_range(cls, value: Optional[float]) -> Optional[float]:
+        if value is not None and not (0.0 <= value <= 1.0):
+            raise ValueError("MIN_SIMILARITY_SCORE must be between 0.0 and 1.0")
+        return value
     max_active_sessions: int = 500
     enable_llm_injection_guard: bool = False
 

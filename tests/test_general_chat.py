@@ -228,3 +228,25 @@ def test_bug_a_per_mode_rag_gate_passes_grounded_chunks_and_preserves_cross_role
     assert r_chat.status_code == 200
     assert r_chat.json()["answer"] == "General conversational reply without docs."
     assert r_chat.json()["sources"] == []
+
+
+def test_min_similarity_score_optional_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.setenv("MIN_SIMILARITY_SCORE", "")
+    get_settings.cache_clear()
+    assert get_settings().min_similarity_score is None
+    assert get_min_similarity_score("dense") == 0.33
+    assert get_min_similarity_score("hybrid") == 0.38
+    assert get_min_similarity_score("hybrid_rerank") == 0.15
+
+    # Explicit 0.22 works as an override without being hijacked by per-mode defaults
+    monkeypatch.setenv("MIN_SIMILARITY_SCORE", "0.22")
+    get_settings.cache_clear()
+    assert get_settings().min_similarity_score == 0.22
+    assert get_min_similarity_score("hybrid_rerank") == 0.22
+    assert get_min_similarity_score("hybrid") == 0.22
+
+    with pytest.raises(ValueError):
+        Settings(min_similarity_score=1.5)
+    get_settings.cache_clear()

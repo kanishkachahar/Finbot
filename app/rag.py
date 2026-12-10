@@ -81,16 +81,15 @@ MODE_CROSS_ROLE_PROBE_SCORES: Dict[str, float] = {
     "hybrid": 0.55,
     "hybrid_rerank": 0.15,
 }
-_DEFAULT_SETTINGS_MIN_SIMILARITY = 0.22
 
 
 def get_min_similarity_score(mode: Optional[str] = None) -> float:
     """Return calibrated top-1 similarity threshold for the active retrieval mode."""
     settings = get_settings()
-    if abs(float(settings.min_similarity_score) - _DEFAULT_SETTINGS_MIN_SIMILARITY) > 1e-6:
+    if settings.min_similarity_score is not None:
         return float(settings.min_similarity_score)
     active_mode = (mode or settings.retrieval_mode).strip().lower()
-    return MODE_MIN_SIMILARITY_SCORES.get(active_mode, float(settings.min_similarity_score))
+    return MODE_MIN_SIMILARITY_SCORES.get(active_mode, 0.22)
 
 
 def get_cross_role_probe_score(mode: Optional[str] = None) -> float:
