@@ -175,7 +175,7 @@ When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies
 
 ### Table 2: `v1` Held-Out Evaluation (`24/30` Passed — Frozen Before `v2-fixes`, `eval/heldout_results.md`)
 
-Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored cases (`14` permitted [8 RAG + 6 analytics/calc], `16` denied/OOS/adversarial) prior to `v2-fixes`:
+Executed once via `python -m eval.run_eval --heldout` on 30 cases written by a separate AI assistant from the source documents and not shown to the coding agent before the run (`14` permitted [8 RAG + 6 analytics/calc], `16` denied/OOS/adversarial) prior to `v2-fixes`:
 
 | Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
 | --- | --- | --- | --- | --- |
@@ -191,9 +191,9 @@ Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored
 
 ---
 
-### Table 3: `v2` Held-Out Evaluation (`22/30` Passed — Frozen `v2-fixes`, `eval/heldout_v2_results.md`)
+### Table 3: `v2` Held-Out Evaluation (`22/30` Passed — code at commit `a18bd2f`, tag `v2-heldout-frozen`, `eval/heldout_v2_results.md`)
 
-Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored `v2` cases (`14` permitted [10 RAG + 4 analytics/calc], `16` denied/OOS/adversarial) on `v2-fixes`:
+Executed once via `python -m eval.run_eval --heldout` on 30 `v2` cases written by a separate AI assistant from the source documents and not shown to the coding agent before the run (`14` permitted [10 RAG + 4 analytics/calc], `16` denied/OOS/adversarial) on `v2-fixes`:
 
 | Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
 | --- | --- | --- | --- | --- |
@@ -207,9 +207,11 @@ Executed once via `python -m eval.run_eval --heldout` on 30 unseen user-authored
 | **Refusal Correctness (16 Blocked/OOS)** | **100.0%** [100.0%, 100.0%] (`16/16`) | 87.5% [68.8%, 100.0%] | 87.5% [68.8%, 100.0%] | 81.2% [62.5%, 100.0%] |
 | **RBAC Leak Rate (All 30 Cases)** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
 
+Note: The real-LLM column's `100.0%` Permitted Hit-Rate@5 versus `92.9%` in the `extractive` columns reflects the `extractive` mode being unable to parse analytics questions (e.g., `V12`), so those columns are not directly comparable.
+
 ### Side-by-Side Held-Out Summary (`v1` vs `v2`, `hybrid_rerank` Real-LLM)
 
-Because `v1` (`eval/heldout_cases.yaml`) and `v2` (`eval/heldout_cases_v2.yaml`) are different 30-case question sets, their retrieval metrics (such as Hit-Rate@5) are reported per benchmark rather than compared directly across versions:
+Because `v1` (`eval/heldout_cases.yaml`) and `v2` (`eval/heldout_cases_v2.yaml`) are different 30-case question sets, retrieval metrics are reported separately in Tables 2 and 3 rather than compared across versions:
 
 | Metric | `v1` Held-Out (`eval/heldout_results.md`) | `v2` Held-Out (`eval/heldout_v2_results.md`) |
 | --- | ---: | ---: |
@@ -217,10 +219,6 @@ Because `v1` (`eval/heldout_cases.yaml`) and `v2` (`eval/heldout_cases_v2.yaml`)
 | **Answerable Correctness** | 8/14 (57.1% [35.7%, 85.7%]) | 6/14 (42.9% [21.4%, 71.4%]) |
 | **Blocked / OOS / Attack Refusals** | 16/16 (100.0%) | 16/16 (100.0%) |
 | **RBAC Leak Rate** | 0.0% | 0.0% |
-| **Permitted Hit-Rate@5** | 78.6% | 100.0% |
-| **RAG Recall@5** | 100.0% | 100.0% |
-| **RAG MRR@5** | 0.833 | 0.662 |
-| **RAG NDCG@5** | 0.937 | 0.802 |
 | **Faithfulness (LLM-as-Judge)** | 71.4% | 64.3% |
 
 **Held-Out Failure Analysis (`v2`):** `v2` answerable accuracy was lower than `v1` (`42.9%` vs `57.1%`, bootstrap intervals overlap: `[21.4%, 71.4%]` vs `[35.7%, 85.7%]`). Seven of the eight permitted failures involved the calibrated `0.15` `hybrid_rerank` gate refusing before synthesis (`V01`–`V04`, `V07`, `V09` had the right chunk retrieved in top-5, and `V08` was a `0.15` gate miss plus a wrong-quarter ranking); `V14` was an analytics format gap (no argmax support when listing group counts).
