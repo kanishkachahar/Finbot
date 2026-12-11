@@ -1,6 +1,8 @@
 # FinBot Full Read-Only Security, Reliability & Evaluation Audit Report
 
-- **Branch / Tag Audited**: `v2-fixes` (`bf0c36d`, matching tag `v2-fixes-frozen` checks)
+> Historical audit of v2-fixes (tag v2-fixes-frozen). Most findings were fixed in later commits. Finding 6 was partly fixed (zero-width filename spoofing); findings 11, 13 and 15 remain open, with 13 and 15 disclosed in the README Limitations; finding 14 is informational.
+
+- **Branch / Tag Audited**: `v2-fixes` (tag `v2-fixes-frozen`)
 - **Audit Mode**: Strictly read-only inspection and isolated temporary-clone execution (`<temp-clone>` on Python `3.12.16`, removed after verification). No code, config, data, docs, or commits were modified; no held-out files (`eval/heldout_*`, `eval/transcript_heldout.jsonl`) were opened.
 
 ---
@@ -24,7 +26,7 @@ Hard RBAC boundaries (Qdrant retrieval payload filters, BM25 pre-filtering, Cros
 | 11 | **LOW** | E.22 | `filter_output_for_role` strips disallowed citations cleanly, but filename text blocklist (`DEPARTMENT_FILE_OWNERS`) covers only static corpus files, not cross-dept dynamic upload names | `app/security.py:224-244`, probe `custom_hr_upload.md` |
 | 12 | **LOW** | H.33 | Unused/dead definitions: `Settings.use_reranker`, `rag.is_prompt_injection()`, and `rag._handle_conversational_turn()` | `app/config.py:60`, `app/rag.py:353, 807` |
 | 13 | **LOW** | D.17 | `_preprocess_numeric_shorthand` rewrites `1 % 0` into `(1 * 0.01) 0` (syntax error), breaking modulo operator `%` | `app/calc.py:48` |
-| 14 | **LOW** | F.24, H.34 | Older git commit `edc49c4` retains a `/Users/...` path (`docs/REVIEW_GUIDE.md:249`, removed in `92652e2`); `psycopg2-binary==2.9.13` uses `LGPL with exceptions` | `git show edc49c4`, `importlib.metadata` |
+| 14 | **LOW** | F.24, H.34 | Older git commit `472289a` retains a `/Users/...` path (`docs/REVIEW_GUIDE.md:249`, removed in `4a02d25`); `psycopg2-binary==2.9.13` uses `LGPL with exceptions` | `git show 472289a`, `importlib.metadata` |
 | 15 | **LOW** | D.15, C.11 | `app/router.py` routes `"total revenue in Q2 2024"` to `rag` instead of `analytics` (`_ANALYTICS_TABLE_OR_COL_RE` expects `revenue_musd`); `run_ingestion` logs noisy `(452 > 256)` transformers warnings when probing unsplit sections | `app/router.py:18-28`, `app/ingest.py:277` |
 
 ---
@@ -188,7 +190,7 @@ Timed 16 adversarial inputs against `safe_eval_arithmetic` & `try_calculate_quer
 ### 24. Git History & Working Tree Secret/Path Scan (`F.24`) — **LOW Finding**
 - Working tree tracks **none** of `.env`, `logs/`, `qdrant_db/`, `.venv/`, or `eval/transcript_*.jsonl`.
 - `detect-secrets scan` across non-heldout files flagged only test fixtures in `tests/test_security_hardening.py:28,30,123` (synthetic secrets for unit tests).
-- No live API keys (`gsk_`, `sk-`) exist in git history; commit `edc49c4` (`docs/REVIEW_GUIDE.md:249`) contained a local `/Users/` path (subsequently removed in commit `92652e2`, leaving the current working tree clean).
+- No live API keys (`gsk_`, `sk-`) exist in git history; an earlier revision of `docs/REVIEW_GUIDE.md` contained a local `/Users/` path that was later removed, leaving the current working tree clean.
 
 ### 25. Audit Log Hygiene (`F.25`)
 - Inspected `app/audit.py:14-68` and `logs/audit.jsonl`: `_CTRL_RE` strips `\x00-\x1f\x7f` (preventing JSONL/newline log forging), `_SECRET_PATTERNS` redacts `Bearer`, `eyJ...` JWTs, `gsk_`/`sk-`/`hf_` keys, and `password=/secret=/token=/api_key=`, query text is capped at `2000` chars, and full document chunks are never logged (only `department/source_file#section` tags).
@@ -248,7 +250,7 @@ Re-derived from `eval/run_eval.py:318-423` and verified with 4 synthetic cases (
 | `README.md:171` | `150-Case Baseline (v1-heldout-frozen)`: `92.0%`, `100.0%`, `0.882`, `0.954`, `66.0%`, `90.0%`, `99.0%`, `0.0%` | `eval/results.md:13-20` & `eval/results.json` (`real_llm_hybrid_rerank`) | **VERIFIED (as v1 baseline)** |
 | `README.md:175-189` | Table 2: `v1` Held-Out Evaluation (`24/30`, metrics) | Not checked (opening `eval/heldout_results.md` prohibited) | **UNCHECKED (Constraint)** |
 | `REVIEW_GUIDE.md:54,57` | `10 FinSolve documents`, `hr_data.csv (100 rows)`, `150-case benchmark` | `len(data/) == 10`, `100` rows, `150` cases (omits `24`-case `dev_cases.yaml`) | **VERIFIED (partial)** |
-| `REVIEW_GUIDE.md:59,252` | `15 pytest suites (111 tests total)` -> wait: lines `59,252` were updated to `14 pytest suites (127 tests total)` in commit `05d429e` | `ls -1 tests/test_*.py \| wc -l == 14`; `pytest -q == 127 passed` | **VERIFIED** |
+| `REVIEW_GUIDE.md:59,252` | `15 pytest suites (111 tests total)` -> lines `59,252` were later updated to `14 pytest suites (127 tests total)` in commit `a4968d2` | `ls -1 tests/test_*.py \| wc -l == 14`; `pytest -q == 127 passed` | **VERIFIED** |
 | `REVIEW_GUIDE.md:109,157` | Per-mode thresholds (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`), probe (`0.33`/`0.55`/`0.15`/`0.35`) | `app/rag.py:74-83`, `app/graph_flow.py:183-196` | **VERIFIED** |
 | `REVIEW_GUIDE.md:119-121` | `TARGET_MAX_TOKENS = 750`, `minimum 500`, `OVERLAP_TOKENS = 75`, `~1.3 tokens/word` | `app/ingest.py:44,87-90`: replaced by model `max_seq_length=256` & `DEFAULT_OVERLAP_TOKENS=32` | **STALE** |
 | `REVIEW_GUIDE.md:212` | `50` permitted (`35` RAG, `11` analytics, `4` calc) | `eval/cases.yaml` on `v2-fixes`: `40` RAG + `10` analytics/calc (`<temp-out>/audit_cases.md:4`); `35+15` was `v1` | **STALE** |

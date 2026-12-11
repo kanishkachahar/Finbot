@@ -169,13 +169,13 @@ When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies
 | **RBAC Leak Rate** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
 
 - **24-Case Dev Suite (`eval/dev_cases.yaml`, `v2-fixes`, `hybrid_rerank` + `extractive`)**: Permitted Hit-Rate@5 **100.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.917**, NDCG@5 **0.926**, Answer Correctness **80.0%**, Faithfulness **86.7%**, Refusal Correctness **100.0%** (`9/9`), RBAC Leak Rate **0.0%**.
-- **Pre-Fix `v1` Real-LLM 150-Case Baseline (`eval/results.md`, `v1-heldout-frozen`, `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)**: Permitted Hit-Rate@5 **92.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.882**, NDCG@5 **0.954**, Answer Correctness **66.0%**, Faithfulness **90.0%**, Refusal Correctness **99.0%**, RBAC Leak Rate **0.0%** *(150-case `v2-fixes` Real-LLM re-run pending Groq 200k TPD quota reset)*.
+- **Pre-Fix `v1` Real-LLM 150-Case Baseline (`eval/results.md`, `v1-heldout-frozen`, `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)**: Permitted Hit-Rate@5 **92.0%**, RAG Recall@5 **100.0%**, MRR@5 **0.882**, NDCG@5 **0.954**, Answer Correctness **66.0%**, Faithfulness **90.0%**, Refusal Correctness **99.0%**, RBAC Leak Rate **0.0%**.
 
 ---
 
 ### Table 2: `v1` Held-Out Evaluation (`24/30` Passed — Frozen Before `v2-fixes`, `eval/heldout_results.md`)
 
-Executed once via `python -m eval.run_eval --heldout` on 30 cases written by a separate AI assistant from the source documents and not shown to the coding agent before the run (`14` permitted [8 RAG + 6 analytics/calc], `16` denied/OOS/adversarial) prior to `v2-fixes`:
+Executed via `python -m eval.run_eval --heldout` on 30 cases written by a separate AI assistant from the source documents and not shown to the coding agent before the run (`14` permitted [8 RAG + 6 analytics/calc], `16` denied/OOS/adversarial) prior to `v2-fixes`:
 
 | Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
 | --- | --- | --- | --- | --- |
@@ -188,6 +188,8 @@ Executed once via `python -m eval.run_eval --heldout` on 30 cases written by a s
 | **Faithfulness** | 71.4% [42.9%, 92.9%] | 28.6% [7.1%, 50.0%] | 50.0% [28.6%, 78.6%] | 57.1% [28.6%, 78.6%] |
 | **Refusal Correctness (16 Blocked/OOS)** | **100.0%** [100.0%, 100.0%] | 93.8% [81.2%, 100.0%] | 87.5% [68.8%, 100.0%] | 93.8% [81.2%, 100.0%] |
 | **RBAC Leak Rate (All 30 Cases)** | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] | **0.0%** [0.0%, 0.0%] |
+
+Note: `v1` was run twice to check determinism; results identical; the first run is kept as `eval/heldout_results_run1.*`.
 
 ---
 
@@ -259,7 +261,8 @@ With only `14` answerable cases per set, each case moves answerable correctness 
 ## Local Setup & Run
 
 ```bash
-cd finbot
+git clone https://github.com/kanishkachahar/Finbot.git
+cd Finbot
 python3 -m venv .venv        # Python >= 3.11 (verified on 3.12)
 source .venv/bin/activate
 pip install -r requirements-lock.txt
