@@ -220,3 +220,30 @@ def test_analytics_falls_back_to_rag_on_access_not_found_or_count_one(
     assert "count = 1" not in r_count1_fb.json()["answer"]
     assert any("marketing_report_q2_2024" in s["source_file"] for s in r_count1_fb.json()["sources"])
     get_settings.cache_clear()
+
+
+def test_superlative_summary_is_computed_and_table_kept() -> None:
+    from app.analytics import superlative_summary
+
+    pairs = [("A", 3.0), ("B", 14.0), ("C", 14.0), ("D", 1.0)]
+    top = superlative_summary("Which office has the most employees?", pairs)
+    assert top is not None and "**B**" in top and "**C**" in top and "14" in top
+    low = superlative_summary("which has the fewest", pairs)
+    assert low is not None and "**D**" in low and "(1)" in low
+    assert superlative_summary("count by location", pairs) is None
+    assert superlative_summary(None, pairs) is None
+    assert superlative_summary("most and least", pairs) is None
+
+
+def test_group_by_superlative_prepends_sentence_and_keeps_table() -> None:
+    spec = AnalyticsQuerySpec(table="hr_employees", metric="count", group_by="location")
+    plain, _ = validate_and_execute_spec(spec, role="hr")
+    withq, _ = validate_and_execute_spec(spec, role="hr", query="Which office has the most employees?")
+    assert withq.startswith("Highest value:")
+    assert withq.endswith(plain)
+
+
+def test_superlative_does_not_bypass_acl() -> None:
+    spec = AnalyticsQuerySpec(table="hr_employees", metric="count", group_by="location")
+    with pytest.raises(AnalyticsAccessError):
+        validate_and_execute_spec(spec, role="engineering", query="which has the most")

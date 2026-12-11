@@ -246,7 +246,33 @@ def _normalize_quarter_value(value: Any) -> Any:
     return value
 
 
-def validate_and_execute_spec(spec: AnalyticsQuerySpec, role: str) -> Tuple[str, SourceCitation]:
+_SUPERLATIVE_MAX_RE = re.compile(r"\b(most|largest|highest|biggest|greatest|maximum|max|top)\b", re.I)
+_SUPERLATIVE_MIN_RE = re.compile(r"\b(least|lowest|smallest|fewest|minimum|min|bottom)\b", re.I)
+
+
+def superlative_summary(query: Optional[str], pairs: List[Tuple[str, float]]) -> Optional[str]:
+    """Return one computed sentence naming the extreme group, or None.
+
+    Deterministic (not LLM-written): only applies when the query asks for a
+    highest/lowest group. The full grouped table is still shown by the caller.
+    """
+    if not query or not pairs:
+        return None
+    wants_max = bool(_SUPERLATIVE_MAX_RE.search(query))
+    wants_min = bool(_SUPERLATIVE_MIN_RE.search(query))
+    if wants_max == wants_min:  # neither, or contradictory
+        return None
+    target = max(v for _, v in pairs) if wants_max else min(v for _, v in pairs)
+    winners = [name for name, v in pairs if v == target]
+    word = "Highest" if wants_max else "Lowest"
+    names = ", ".join(f"**{w}**" for w in winners)
+    each = " each" if len(winners) > 1 else ""
+    return f"{word} value: {names} ({round(target, 2):g}{each})."
+
+
+def validate_and_execute_spec(
+    spec: AnalyticsQuerySpec, role: str, query: Optional[str] = None
+) -> Tuple[str, SourceCitation]:
     """
     Validate spec against table/column whitelists and RBAC rules, then execute via pandas.
     """
@@ -332,6 +358,9 @@ def validate_and_execute_spec(spec: AnalyticsQuerySpec, role: str) -> Tuple[str,
             f"Analytics result from `{schema.source_file}` ({metric_desc} grouped by `{spec.group_by}`):\n\n"
             + "\n".join(lines)
         )
+        summary = superlative_summary(query, [(str(i), float(v)) for i, v in grouped.items()])
+        if summary:
+            answer = summary + "\n\n" + answer
     else:
         if spec.metric == "count":
             val_num = int(len(df))

@@ -183,7 +183,7 @@ def _run_rag_tool(
     mode_min_score = rag_mod.get_min_similarity_score(mode)
     upload_min_score = min(mode_min_score, 0.22)
     has_upload_hit = any(c.is_upload and c.score >= upload_min_score for c in chunks)
-    top_passes_gate = bool(chunks) and (chunks[0].score >= mode_min_score or has_upload_hit)
+    top_passes_gate = bool(chunks) and (max(c.score for c in chunks) >= mode_min_score or has_upload_hit)
 
     if not top_passes_gate:
         if provider != "extractive" and not is_enterprise_domain_query(query):
@@ -313,7 +313,7 @@ def tools_node(state: FinBotGraphState, config: RunnableConfig) -> FinBotGraphSt
 
         if spec is not None:
             try:
-                ans_text, citation = validate_and_execute_spec(spec, verified_role)
+                ans_text, citation = validate_and_execute_spec(spec, verified_role, query=query)
                 is_trivial_count_one = (
                     not spec.group_by
                     and spec.metric == "count"

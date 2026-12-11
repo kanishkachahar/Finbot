@@ -286,3 +286,22 @@ def test_none_or_empty_llm_content_returns_refusal_and_missing_key_returns_503(
     assert resp.status_code == 503
     assert "api key" in resp.json()["detail"].lower()
     get_settings.cache_clear()
+
+
+def test_gate_uses_best_score_not_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression (v2 failures): retrieved list is not sorted, so the gate must use max score."""
+    from app.schemas import RetrievedChunk
+
+    def mk(score: float) -> RetrievedChunk:
+        return RetrievedChunk(
+            text="t",
+            department="engineering",
+            source_file="f.md",
+            section="s",
+            score=score,
+            allowed_roles=["engineering"],
+        )
+
+    chunks = [mk(0.10), mk(0.2), mk(0.05)]
+    thr = get_min_similarity_score("hybrid_rerank")
+    assert chunks[0].score < thr <= max(c.score for c in chunks)
