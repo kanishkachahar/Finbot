@@ -28,7 +28,7 @@ jobs:
           pip install -r requirements-lock.txt -r requirements-dev.txt
 
       - name: Lint with ruff
-        run: ruff check app ui tests eval
+        run: ruff check app ui tests eval scripts
 
       - name: Type-check with mypy
         run: mypy app ui

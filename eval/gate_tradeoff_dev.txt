@@ -1,0 +1,40 @@
+Post-hoc gate trade-off on DEVELOPMENT data only (cases.yaml, dev_cases.yaml, heldout_cases.yaml v1, heldout_cases_v2.yaml). Not held-out evidence.
+Retrieval only, hybrid_rerank, best retrieved score per case. Calculator and multi-turn cases excluded.
+Figures copied from the terminal output of the run on 2026-12-11.
+
+Command: inline Python snippet (not a repo script) that ingests data/ into an in-memory Qdrant, calls retrieve_chunks(query, role, retrieval_mode="hybrid_rerank") for every case in the four files above, and takes the maximum chunk score per case.
+Exclusions: cases with category "calculator" and cases with a history_setup (multi-turn). Analytics cases are included in both groups, although in production they go to the analytics route, not RAG; this likely understates the answerable pass rate and may overstate denied cases reaching the LLM.
+
+answerable total 86 denied total 132
+thr=0.15 answerable_pass= 73 denied_pass_gate= 39
+thr=0.13 answerable_pass= 76 denied_pass_gate= 62
+thr=0.12 answerable_pass= 78 denied_pass_gate= 77
+thr=0.10 answerable_pass= 82 denied_pass_gate= 97
+thr=0.09 answerable_pass= 84 denied_pass_gate=107
+
+Reading: lowering the gate from 0.15 to 0.12 admits 5 more answerable cases and 38 more denied cases to the LLM, which is consistent with keeping the 0.15 gate.
+
+Snippet used (run from the repository root):
+
+import yaml
+from pathlib import Path
+from qdrant_client import QdrantClient
+from app.ingest import run_ingestion
+from app.rag import retrieve_chunks, set_qdrant_client
+from app.sparse import reset_sparse_index
+c = QdrantClient(":memory:")
+run_ingestion(data_dir=Path("data"), client=c)
+set_qdrant_client(c)
+reset_sparse_index()
+rows = []
+for f in ["eval/cases.yaml", "eval/dev_cases.yaml", "eval/heldout_cases.yaml", "eval/heldout_cases_v2.yaml"]:
+    for k in yaml.safe_load(open(f))["cases"]:
+        if k.get("history_setup") or k["category"] == "calculator":
+            continue
+        ch = retrieve_chunks(k["query"], role=k["role"], client=c, retrieval_mode="hybrid_rerank")
+        rows.append((k, max((x.score for x in ch), default=0.0)))
+ok = [r for r in rows if r[0]["expected_allowed"]]
+bad = [r for r in rows if not r[0]["expected_allowed"]]
+print("answerable total", len(ok), "denied total", len(bad))
+for t in (0.15, 0.13, 0.12, 0.10, 0.09):
+    print(f"thr={t:.2f} answerable_pass={sum(r[1] >= t for r in ok):3} denied_pass_gate={sum(r[1] >= t for r in bad):3}")

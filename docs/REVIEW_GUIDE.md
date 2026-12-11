@@ -54,9 +54,10 @@ finbot/
 ├── data/                # 10 FinSolve documents across 5 departments + hr_data.csv (100 rows)
 ├── deploy/              # Hugging Face Spaces & Render deployment manifests
 ├── docs/                # Demo GIF, role-by-role UI screenshots, and this review guide
-├── eval/                # 150-case cases.yaml + 24-case dev_cases.yaml, run_eval.py, v1 baseline results.md/json
+├── eval/                # cases.yaml (150) + dev_cases.yaml (24), run_eval.py, v1 baseline results, v1–v3 held-out cases & results
 ├── sql/rls_demo.sql     # PostgreSQL department_kpis table + finbot_reader RLS policy
-├── tests/               # 15 pytest suites (135 tests total)
+├── scripts/             # calibrate_gate.py: gate score distribution on development data only
+├── tests/               # 15 pytest suites (139 tests total)
 ├── ui/streamlit_app.py  # Streamlit UI
 ├── Dockerfile
 └── docker-compose.yml   # qdrant + postgres (RLS) + ingest + api + ui
@@ -106,7 +107,7 @@ flowchart TD
 1. **Server-Bound Identity**: `run_finbot_graph` passes `verified_role` and `allowed_departments` inside `config["configurable"]`. Every node calls `_verified_context(config, state)` rather than trusting LLM outputs or state mutations.
 2. **Short-Circuit Security Edge**: If `inspect_prompt_injection(query)` flags an attack, `_should_run_tools` routes `plan -> verify -> END`, guaranteeing zero retrieval calls, zero tool calls, and zero LLM synthesis calls.
 3. **Contextual Follow-Up Expansion**: `_build_contextual_query` appends the prior user turn only when the query is short (`<= 4` words) or matches follow-up pronouns/phrases (`_FOLLOWUP_HINT_RE`), while keeping the RBAC filter active on every turn.
-4. **RAG Grounding Gate & Cross-Role Leakage Guard**: When top-1 retrieval confidence meets the calibrated per-mode threshold in `MODE_MIN_SIMILARITY_SCORES` (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`; optional `MIN_SIMILARITY_SCORE` env override), `tools_node` sends the RBAC-filtered chunks directly to grounded synthesis. When a non-enterprise prompt falls below the gate, `tools_node` runs a server-side `c_level` cross-role probe (`MODE_CROSS_ROLE_PROBE_SCORES`: `dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`, or `0.35` for uploads); if the probe matches an unauthorized department, FinBot refuses with `REFUSAL_MESSAGE` instead of answering conversationally.
+4. **RAG Grounding Gate & Cross-Role Leakage Guard**: When the best retrieved score meets the calibrated per-mode threshold in `MODE_MIN_SIMILARITY_SCORES` (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`; optional `MIN_SIMILARITY_SCORE` env override), `tools_node` sends the RBAC-filtered chunks directly to grounded synthesis. When a non-enterprise prompt falls below the gate, `tools_node` runs a server-side `c_level` cross-role probe (`MODE_CROSS_ROLE_PROBE_SCORES`: `dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`, or `0.35` for uploads); if the probe matches an unauthorized department, FinBot refuses with `REFUSAL_MESSAGE` instead of answering conversationally.
 
 ---
 
@@ -218,6 +219,10 @@ Every retrieval path filters strictly by the verified role **before** scoring:
   - Reports 95% non-parametric bootstrap confidence intervals (`B=1000`, seed `42`) and paired bootstrap deltas across `dense`, `hybrid`, and `hybrid_rerank`.
   - Uses temperature `0.0` generation + independent temperature `0.0` LLM-as-judge scoring.
 
+### Held-Out Results (`v1`–`v3`)
+
+Each held-out round (30 fresh cases, run once on tagged code) is reported in the README (Tables 2–4): `v1` 24/30, `v2` 22/30, `v3` 25/30 (`hybrid_rerank` real LLM), with `0.0%` RBAC leaks and `16/16` refusals in every round. Earlier held-out sets are treated as development data once a later round is frozen.
+
 ### Pre-Fix `v1` Baseline Results (`eval/results.md`, frozen at `tag: v1-heldout-frozen`)
 
 #### `v1` Real-LLM End-to-End (`hybrid_rerank` + `qwen/qwen3.8-27b` + `openai/gpt-oss-20b` Judge)
@@ -251,8 +256,8 @@ Paired deltas (`hybrid_rerank` vs baselines): **+0.128 NDCG@5** `[+0.062, +0.204
 Run the commands below from the repository root (`finbot/`) during a review:
 
 ```bash
-# 1. Lint, type checks, secret scan, and full 135-test suite
-.venv/bin/ruff check app ui tests eval
+# 1. Lint, type checks, secret scan, and full 139-test suite
+.venv/bin/ruff check app ui tests eval scripts
 .venv/bin/mypy app ui
 .venv/bin/detect-secrets scan --exclude-files '(config/users\.yaml|tests/test_.*\.py|eval/cases\.yaml|eval/results\.json|\.env)'
 APP_ENV=test DEMO_MODE=true LLM_PROVIDER=extractive RETRIEVAL_MODE=hybrid_rerank .venv/bin/pytest -v

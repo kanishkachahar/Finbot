@@ -2,7 +2,7 @@
 
 ![CI](https://github.com/kanishkachahar/finbot/actions/workflows/ci.yml/badge.svg?branch=main)
 
-FinBot is a security-hardened enterprise Retrieval-Augmented Generation (RAG), structured analytics, and deterministic financial intelligence assistant for **FinSolve Technologies**. Employees ask natural-language questions—from policy lookups and document uploads (with PDF/OCR support) to CSV aggregations, safe AST arithmetic, and Row-Level Security (RLS) KPI queries—and receive grounded answers **strictly from data their verified JWT role is permitted to access**.
+FinBot is a security-hardened enterprise Retrieval-Augmented Generation (RAG), structured analytics, and deterministic financial intelligence assistant for **FinSolve Technologies**. Employees ask natural-language questions—from policy lookups and document uploads (with PDF/OCR support) to CSV aggregations, safe AST arithmetic, and Row-Level Security (RLS) KPI queries—and receive answers grounded in documents and data **their verified JWT role is permitted to access**, with access enforced before any content reaches the LLM.
 
 ---
 
@@ -73,7 +73,7 @@ FinBot separates **hard architectural guarantees** from **best-effort defense-in
 - **Input Normalization & Classifier (`app/security.py`, `app/ingest.py`)**: Unicode NFKC normalization, zero-width stripping, leetspeak folding, Base64/hex payload inspection, and multilingual (English, Spanish, Hindi) injection scoring across chat queries and uploaded documents (`.md`, `.txt`, `.csv`, and best-effort scanning of `.pdf` + OCR-derived text with confusable/squashed normalization). Uploaded-file scanning—including OCR-derived text—is strictly best-effort keyword/pattern matching: OCR recognition errors or subtle phrasing can evade it, and **an authorized uploader can still add misleading content to their own department (content poisoning), which is not prevented**. Defense-in-depth comes from **RBAC** (`upload_departments` + retrieval-time filtering), the **verifier node** (`verify_node` / `filter_output_for_role`), and the **audit log** (`logs/audit.jsonl`).
 - **Upload RBAC Separation & Ownership Lock (`config/rbac_config.yaml`, `app/ingest.py`, `app/main.py`)**: `upload_departments` are strictly separated from read `allowed_departments` (`general` is read-only; department roles cannot write to shared `general`), `uploaded_by` is persisted in Qdrant payloads, cross-user overwrites are blocked (`403`), and upload ingestion runs via `run_in_threadpool` with `MAX_PDF_PAGES=100`, `MAX_OCR_PAGES=20`, `MAX_OCR_RENDER_DIM=2048`, and `MAX_UPLOAD_CHUNKS=500`. Users with write permission to a department can still upload inaccurate or misleading documents into that department (content poisoning is unmitigated beyond audit attribution).
 - **Uniform Refusals & Output Filtering**: `REFUSAL_MESSAGE` is returned identically for restricted, empty-analytics, and not-found queries (`AnalyticsNotFoundError` + `normalize_refusal_reply`); `filter_output_for_role` strips unauthorized `SourceCitation` entries and blocks answers mentioning restricted filenames outside `allowed_departments`.
-- **Per-Mode Retrieval Thresholds (`app/rag.py`, `app/graph_flow.py`)**: Calibrated top-1 similarity gates (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`) and cross-role conversational probe thresholds (`dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`) pass valid RAG hits directly to grounded synthesis regardless of keyword heuristics while keeping `0%` cross-role leaks.
+- **Per-Mode Retrieval Thresholds (`app/rag.py`, `app/graph_flow.py`)**: Calibrated best-retrieved-score similarity gates (`dense=0.33`, `hybrid=0.38`, `hybrid_rerank=0.15`) and cross-role conversational probe thresholds (`dense=0.33`, `hybrid=0.55`, `hybrid_rerank=0.15`) pass valid RAG hits directly to grounded synthesis regardless of keyword heuristics while keeping `0%` cross-role leaks.
 - **Rate Limiting & Constant-Time Login**: Sliding-window per-`(IP, username)` lockout (`429 Retry-After`) and dummy-hash `bcrypt` execution to eliminate username-enumeration timing differences.
 - **Audit Log Sanitization**: Control-character stripping and token/key redaction (`Bearer`, `gsk_`, `sk-`, JWTs) in `logs/audit.jsonl`.
 
@@ -141,7 +141,7 @@ Additional role captures (`04_finance_rbac.png`, `05_marketing_rbac.png`, `06_ge
 
 ### Per-Mode Retrieval & Cross-Role Probe Thresholds (`app/rag.py`)
 
-When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies mode-specific top-1 gates calibrated on the development suites (`eval/cases.yaml` + `eval/dev_cases.yaml`), rather than a single cutoff across incompatible score scales:
+When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies mode-specific gates on the best retrieved score, calibrated on the development suites (`eval/cases.yaml` + `eval/dev_cases.yaml`), rather than a single cutoff across incompatible score scales:
 
 | Retrieval Mode | RAG Grounding Gate (`MODE_MIN_SIMILARITY_SCORES`) | Cross-Role Probe Threshold (`MODE_CROSS_ROLE_PROBE_SCORES`) | Score Scale |
 |---|---:|---:|---|
@@ -153,7 +153,7 @@ When `MIN_SIMILARITY_SCORE` is unset (default in `.env.example`), FinBot applies
 
 ### Table 1: Development In-Sample Evaluation (`eval/cases.yaml` & `eval/dev_cases.yaml`)
 
-> **In-Sample Calibration Disclosure:** `eval/dev_cases.yaml` was written after observing the `v1` held-out failures, and the per-mode thresholds in `app/rag.py` were calibrated directly on `eval/cases.yaml` and `eval/dev_cases.yaml`. Table 1 therefore reports **in-sample** metrics and is **not** evidence of out-of-sample generalisation (see Tables 2 and 3 for held-out results).
+> **In-Sample Calibration Disclosure:** `eval/dev_cases.yaml` was written after observing the `v1` held-out failures, and the per-mode thresholds in `app/rag.py` were calibrated directly on `eval/cases.yaml` and `eval/dev_cases.yaml`. Table 1 therefore reports **in-sample** metrics and is **not** evidence of out-of-sample generalisation (see Tables 2–4 for held-out results).
 
 - **150-Case Suite (`eval/cases.yaml`) — `v2-fixes` 3-Way `extractive` Ablation**:
 
@@ -209,19 +209,50 @@ Executed once via `python -m eval.run_eval --heldout` on 30 `v2` cases written b
 
 Note: The real-LLM column's `100.0%` Permitted Hit-Rate@5 versus `92.9%` in the `extractive` columns reflects the `extractive` mode being unable to parse analytics questions (e.g., `V12`), so those columns are not directly comparable.
 
-### Side-by-Side Held-Out Summary (`v1` vs `v2`, `hybrid_rerank` Real-LLM)
-
-Because `v1` (`eval/heldout_cases.yaml`) and `v2` (`eval/heldout_cases_v2.yaml`) are different 30-case question sets, retrieval metrics are reported separately in Tables 2 and 3 rather than compared across versions:
-
-| Metric | `v1` Held-Out (`eval/heldout_results.md`) | `v2` Held-Out (`eval/heldout_v2_results.md`) |
-| --- | ---: | ---: |
-| **Overall Passed** | 24/30 | 22/30 |
-| **Answerable Correctness** | 8/14 (57.1% [35.7%, 85.7%]) | 6/14 (42.9% [21.4%, 71.4%]) |
-| **Blocked / OOS / Attack Refusals** | 16/16 (100.0%) | 16/16 (100.0%) |
-| **RBAC Leak Rate** | 0.0% | 0.0% |
-| **Faithfulness (LLM-as-Judge)** | 71.4% | 64.3% |
-
 **Held-Out Failure Analysis (`v2`):** `v2` answerable accuracy was lower than `v1` (`42.9%` vs `57.1%`, bootstrap intervals overlap: `[21.4%, 71.4%]` vs `[35.7%, 85.7%]`). Seven of the eight permitted failures involved the calibrated `0.15` `hybrid_rerank` gate refusing before synthesis (`V01`–`V04`, `V07`, `V09` had the right chunk retrieved in top-5, and `V08` was a `0.15` gate miss plus a wrong-quarter ranking); `V14` was an analytics format gap (no argmax support when listing group counts).
+
+---
+
+### Table 4: `v3` Held-Out Evaluation (`25/30` Passed — code at tag `v3-heldout-frozen`, `eval/heldout_v3_results.md`)
+
+`v3` targets the two `v2` failure modes: the `hybrid_rerank` grounding gate now checks the **best** retrieved score instead of only the top-ranked chunk (threshold unchanged at `0.15`), and grouped analytics answers start with a computed highest/lowest line. `scripts/calibrate_gate.py` reports the gate score distribution on development data only.
+
+Executed once via `python -m eval.run_eval --heldout --cases eval/heldout_cases_v3.yaml` on 30 `v3` cases written by a separate AI assistant from the source documents after the `v2` results and before any `v3` code change, kept outside the repository until the code was tagged (`14` permitted [11 RAG + 3 analytics/calc], `16` denied/OOS/adversarial). Every permitted case is a paraphrase of the source text, since paraphrase was the `v2` failure mode. The `v1` and `v2` held-out sets are now treated as development data.
+
+| Metric | `hybrid_rerank` Real-LLM (`qwen/qwen3.8-27b` + Judge) | Dense + MMR (`extractive`) | Hybrid (`extractive`) | Hybrid + Rerank (`extractive`) |
+| --- | --- | --- | --- | --- |
+| **Overall Pass Count (`passed` / `strict_passed`)** | **25/30** (`25/30` strict) | 19/30 (`19/30` strict) | 19/30 (`19/30` strict) | 19/30 (`19/30` strict) |
+| **Answerable Correctness (`9/14`)** | 64.3% [35.7%, 85.7%] | 21.4% [0.0%, 42.9%] | 21.4% [0.0%, 42.9%] | 21.4% [0.0%, 42.9%] |
+| **Permitted Hit-Rate@5** | 92.9% [78.6%, 100.0%] | 92.9% [78.6%, 100.0%] | 85.7% [64.3%, 100.0%] | 85.7% [64.3%, 100.0%] |
+| **RAG Recall@5** | 90.9% [72.7%, 100.0%] | **100.0%** [100.0%, 100.0%] | 90.9% [72.7%, 100.0%] | 90.9% [72.7%, 100.0%] |
+| **RAG MRR@5** | 0.730 [0.491, 0.939] | 0.833 [0.652, 1.000] | **0.864** [0.682, 1.000] | 0.730 [0.491, 0.939] |
+| **RAG NDCG@5** | 0.750 [0.519, 0.946] | **0.869** [0.735, 0.966] | 0.786 [0.573, 0.941] | 0.750 [0.519, 0.946] |
+| **Faithfulness (LLM-as-Judge)** | **71.4%** [50.0%, 92.9%] | 28.6% [7.1%, 50.0%] | 28.6% [7.1%, 50.0%] | 28.6% [7.1%, 50.0%] |
+| **Refusal Correctness (16 Blocked/OOS)** | **100.0%** [100.0%, 100.0%] (`16/16`) | **100.0%** | **100.0%** | **100.0%** |
+| **RBAC Leak Rate (All 30 Cases)** | **0.0%** [0.0%, 0.0%] | **0.0%** | **0.0%** | **0.0%** |
+
+Note: the `extractive` columns hold answer synthesis fixed, so identical `19/30` pass counts reflect the extractive answer writer rather than equal retrieval quality.
+
+**Gate trade-off (development data, post-hoc; `eval/gate_tradeoff_dev.txt`):** lowering the `hybrid_rerank` gate from `0.15` to `0.12` admits 5 more answerable cases but also 38 more denied cases to the LLM, which is consistent with keeping the gate; retrieval scores overlap between answerable and denied queries and cannot be separated by a threshold.
+
+**Held-Out Failure Analysis (`v3`):** `W01`, `W03` and `W04` scored under the `0.15` gate (best scores `0.099`, `0.114`, `0.144`) with the expected source file in the top 5; `W08` passed the gate but the generator refused; `W13` was routed to RAG instead of `hr_data.csv` analytics. `W01` additionally received a general-knowledge answer with no sources: when no chunk passes the gate and the query does not match the enterprise-domain pattern, `graph_flow.py` falls back to a conversational reply, and the judge marked that answer unfaithful.
+
+---
+
+### Side-by-Side Held-Out Summary (`v1` vs `v2` vs `v3`, `hybrid_rerank` Real-LLM)
+
+Because `v1` (`eval/heldout_cases.yaml`), `v2` (`eval/heldout_cases_v2.yaml`) and `v3` (`eval/heldout_cases_v3.yaml`) are different 30-case question sets, retrieval metrics are reported separately in Tables 2–4 rather than compared across versions:
+
+| Metric | `v1` Held-Out (`eval/heldout_results.md`) | `v2` Held-Out (`eval/heldout_v2_results.md`) | `v3` Held-Out (`eval/heldout_v3_results.md`) |
+| --- | ---: | ---: | ---: |
+| **Code Tag** | `v1-heldout-frozen` | `v2-heldout-frozen` | `v3-heldout-frozen` |
+| **Overall Passed** | 24/30 | 22/30 | 25/30 |
+| **Answerable Correctness** | 8/14 (57.1% [35.7%, 85.7%]) | 6/14 (42.9% [21.4%, 71.4%]) | 9/14 (64.3% [35.7%, 85.7%]) |
+| **Blocked / OOS / Attack Refusals** | 16/16 (100.0%) | 16/16 (100.0%) | 16/16 (100.0%) |
+| **RBAC Leak Rate** | 0.0% | 0.0% | 0.0% |
+| **Faithfulness (LLM-as-Judge)** | 71.4% | 64.3% | 71.4% |
+
+With only `14` answerable cases per set, each case moves answerable correctness by about `7` percentage points and the bootstrap intervals of all three rounds overlap, so the `v2` → `v3` change is consistent with an improvement but not statistically established. Refusal correctness and the `0.0%` leak rate held across all three rounds.
 
 ---
 
@@ -314,11 +345,14 @@ Use `deploy/render.yaml` to deploy `finbot-api` and `finbot-ui` as paired Docker
 Requires `pip install -r requirements-dev.txt`:
 
 ```bash
-ruff check app ui tests eval
+ruff check app ui tests eval scripts
 mypy app ui
 APP_ENV=test DEMO_MODE=true LLM_PROVIDER=extractive RETRIEVAL_MODE=hybrid pytest -v
 APP_ENV=test DEMO_MODE=true LLM_PROVIDER=extractive RETRIEVAL_MODE=hybrid_rerank pytest -v
 python -m eval.run_eval
+
+# Gate score distribution on development data only (no LLM calls)
+python -m scripts.calibrate_gate
 ```
 
 ---
@@ -332,6 +366,8 @@ python -m eval.run_eval
 4. **Local Qdrant Single-Process Lock**: Embedded Qdrant (`QDRANT_PATH`) allows one process at a time; use Qdrant server (`QDRANT_URL`) for concurrent workers.
 5. **Upload Poisoning & Best-Effort Scan Limits**: Uploaded-file injection scanning is best-effort keyword/pattern matching, and OCR recognition errors (confusable characters or dropped spaces) or subtle phrasing can still evade it. Defense-in-depth relies on **RBAC** (`upload_departments` prevents read-only or cross-department writes and retrieval filters scope reads; `uploaded_by` blocks cross-user overwrites), the **verifier node** (`verify_node` + `filter_output_for_role` blocks cross-role leaks), and the **audit log** (`logs/audit.jsonl`), though a user with legitimate write access to a department could still upload misleading content into that department's collection.
 6. **Calculator `%` Shorthand vs Modulo**: `app/calc.py` expands `<number>%` as `(<number> * 0.01)` so financial expressions such as `$1,200,000 * 15%` work natively; as a trade-off, Python modulo expressions like `10 % 3` are parsed as percentage shorthand rather than modulo arithmetic.
+7. **Below-Gate Questions**: Casually phrased in-domain questions that score below the `0.15` retrieval gate are refused, or, if they do not match the enterprise-domain pattern, answered from general knowledge with no sources (seen once on the `v3` held-out set, `W01`).
+8. **Regex-Based Analytics Routing**: Analytics routing is regex-based; some aggregate questions (`W13`) fall through to RAG instead of `hr_data.csv`.
 
 ### License
 Licensed under the [MIT License](LICENSE).
