@@ -123,10 +123,13 @@ python -m app.mcp_server
 
 ## Demo & Screenshots
 
-### Cross-Role RBAC Comparison (`Tony` [Engineering] vs `Natasha` [HR])
-Asking the identical question — *"What is Aadhya Patel's salary in hr_data.csv?"* — produces a safe refusal for Engineering and a cited record for HR:
+### Demo Video
+A 97-second tour of the UI:
+- `Natasha` (HR) asks *"What is Aadhya Patel's salary in hr_data.csv?"* and gets a cited answer, then a headcount from the analytics path; a prompt-injection attempt is refused.
+- `Tony` (Engineering) asks the identical salary question and is refused, then gets a cited answer about encryption.
+- `Kanishka Chahar` (C-level) gets both the Q3 2024 revenue and the salary.
 
-See `02_engineering_rbac.png` (refused for `Tony`) and `03_hr_rbac.png` (answered with sources for `Natasha`) below.
+https://github.com/user-attachments/assets/295c7d8b-8643-4d99-95b7-1fd90c72723c
 
 ### Verified UI Captures
 | Login (`DEMO_MODE=true`) | Engineering (`Tony`) | HR (`Natasha`) |
