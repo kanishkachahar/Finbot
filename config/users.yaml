@@ -41,3 +41,13 @@ users:
     password_hash: "$2b$12$6pE9CkPlgFjPZBcfqJt9juF4z.ZNtfqP6Iu12o1tDCyghwW7HN/d2"
     role: c_level
     demo: true
+
+  - username: Kanishka Chahar
+    password_hash: "$2b$12$pVJVw/VnpdBXuCuoLP8paObPGynHFbdo/h55gBhAjf6kbeCT4QQxW"
+    role: c_level
+    demo: true
+
+  - username: Siddharth Soni
+    password_hash: "$2b$12$dlMtDMeAbdSJxpxKmjYO1.pN7zDvr8lWN7/L75YwLzgAr6lt.VQPi"
+    role: finance
+    demo: true

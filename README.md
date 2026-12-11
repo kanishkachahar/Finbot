@@ -297,6 +297,8 @@ docker compose up --build
 | `Sid` | `sidpass123` | `marketing` | `marketing`, `general` |
 | `Alex` | `generalpass` | `general` | `general` |
 | `Admin` | `adminpass123` | `c_level` | `engineering`, `finance`, `general`, `hr`, `marketing` |
+| `Kanishka Chahar` | `kanishka123` | `c_level` | `engineering`, `finance`, `general`, `hr`, `marketing` |
+| `Siddharth Soni` | `siddharth123` | `finance` | `finance`, `general` |
 
 ---
 

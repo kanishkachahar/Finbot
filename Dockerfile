@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements-lock.txt
 
 COPY app/ ./app/
 COPY ui/ ./ui/
+COPY .streamlit/ ./.streamlit/
 COPY config/ ./config/
 COPY data/ ./data/
 COPY pyproject.toml .

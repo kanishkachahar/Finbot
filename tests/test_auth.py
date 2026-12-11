@@ -33,6 +33,8 @@ def test_authenticate_seeded_users_all_roles() -> None:
         ("Bruce", "securepass", "marketing"),
         ("Alex", "generalpass", "general"),
         ("Admin", "adminpass123", "c_level"),
+        ("Kanishka Chahar", "kanishka123", "c_level"),
+        ("Siddharth Soni", "siddharth123", "finance"),
     ]
     for username, password, expected_role in expected:
         rec = authenticate_user(username, password)
