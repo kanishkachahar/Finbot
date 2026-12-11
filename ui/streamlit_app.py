@@ -204,6 +204,8 @@ html, body, [class*="css"] {
 .fb-login-brand p { color: var(--fb-muted); margin: 0.35rem 0 0; font-size: 0.95rem; }
 .fb-pills { display: flex; justify-content: center; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; }
 .fb-pill { font-size: 0.75rem; color: var(--fb-muted); border: 1px solid var(--fb-border); border-radius: 999px; padding: 3px 10px; }
+.st-key-demo_accounts table { width: 100%; font-size: 0.82rem; }
+.st-key-demo_accounts table code { font-size: 0.78rem; }
 [data-testid="stForm"] { background: var(--fb-surface); border: 1px solid var(--fb-border); border-radius: 16px; padding: 1.4rem 1.4rem 1rem; }
 
 /* ---------- Sidebar ---------- */
@@ -414,7 +416,7 @@ def _render_sources(sources: List[Dict[str, Any]]) -> None:
 
 
 def _render_login_page() -> None:
-    _, col_mid, _ = st.columns([1, 1.3, 1])
+    _, col_mid, _ = st.columns([1, 2, 1])
     with col_mid:
         st.markdown(
             f"""
@@ -447,7 +449,7 @@ def _render_login_page() -> None:
                     st.rerun()
 
         if _is_demo_mode():
-            with st.expander("Demo accounts"):
+            with st.container(key="demo_accounts"), st.expander("Demo accounts"):
                 st.markdown(
                     "| Username | Password | Role |\n|---|---|---|\n"
                     + "\n".join(f"| `{u}` | `{p}` | `{r}` |" for u, p, r in DEMO_ACCOUNTS)
@@ -536,8 +538,10 @@ def _render_chat_page() -> None:
     target_dept = _render_sidebar()
     _render_header()
 
+    welcome = st.empty()
     if not st.session_state.messages and not pending_prompt:
-        _render_empty_state()
+        with welcome.container():
+            _render_empty_state()
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
@@ -552,6 +556,7 @@ def _render_chat_page() -> None:
         file_type=["pdf", "md", "markdown", "txt", "csv"],
     )
     if submission:
+        welcome.empty()
         if isinstance(submission, str):
             typed_text = submission.strip()
             attached_files: List[Any] = []

@@ -126,14 +126,14 @@ python -m app.mcp_server
 ### Cross-Role RBAC Comparison (`Tony` [Engineering] vs `Natasha` [HR])
 Asking the identical question — *"What is Aadhya Patel's salary in hr_data.csv?"* — produces a safe refusal for Engineering and a cited record for HR:
 
-![FinBot HR vs Engineering RBAC Demo](docs/demo/rbac_demo.gif)
+See `02_engineering_rbac.png` (refused for `Tony`) and `03_hr_rbac.png` (answered with sources for `Natasha`) below.
 
 ### Verified UI Captures
-| Login (`DEMO_MODE=true`) | Engineering (`Tony`) | HR Analytics (`Natasha`) |
+| Login (`DEMO_MODE=true`) | Engineering (`Tony`) | HR (`Natasha`) |
 |---|---|---|
 | ![Login Screen](docs/screenshots/01_login_screen.png) | ![Engineering Chat](docs/screenshots/02_engineering_rbac.png) | ![HR Chat](docs/screenshots/03_hr_rbac.png) |
 
-Additional role captures (`04_finance_rbac.png`, `05_marketing_rbac.png`, `06_general_rbac.png`, `07_c_level_rbac.png`) are stored in `docs/screenshots/`.
+Each capture shows one cited answer and one refused out-of-role question; `07_c_level_rbac.png` shows both answered. Additional role captures (`04_finance_rbac.png` [`Siddharth Soni`], `05_marketing_rbac.png` [`Bruce`], `06_general_rbac.png` [`Alex`], `07_c_level_rbac.png` [`Kanishka Chahar`]) are stored in `docs/screenshots/`.
 
 ---
 
